@@ -88,10 +88,10 @@ fun PermissionsScreen(onAllPermissionsGranted: () -> Unit) {
 
         PermissionCard(
             title = "App Permissions",
-            description = "Bluetooth (to detect your car), Notifications (to run in background), and Camera (for shake-to-flashlight).",
+            description = "Bluetooth (to detect your car and connect to the OBD-II adapter) and Notifications (to run in the background and show battery health).",
             isGranted = hasRuntimePermissions,
             onGrantClick = {
-                val permissionsToRequest = mutableListOf(Manifest.permission.CAMERA)
+                val permissionsToRequest = mutableListOf<String>()
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                     permissionsToRequest.add(Manifest.permission.BLUETOOTH_CONNECT)
                     permissionsToRequest.add(Manifest.permission.BLUETOOTH_SCAN)
@@ -197,7 +197,7 @@ fun PermissionCard(
 }
 
 private fun checkRuntimePermissions(context: Context): Boolean {
-    val requiredPermissions = mutableListOf(Manifest.permission.CAMERA)
+    val requiredPermissions = mutableListOf<String>()
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
         requiredPermissions.add(Manifest.permission.BLUETOOTH_CONNECT)
         requiredPermissions.add(Manifest.permission.BLUETOOTH_SCAN)

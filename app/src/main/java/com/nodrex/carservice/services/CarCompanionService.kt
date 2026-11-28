@@ -1,48 +1,78 @@
 package com.nodrex.carservice.services
 
+import android.companion.AssociationInfo
 import android.companion.CompanionDeviceService
+import android.content.Context
 import android.content.Intent
-import android.widget.Toast
+import android.media.AudioManager
+import android.view.KeyEvent
 import androidx.core.content.ContextCompat
+import com.nodrex.carservice.data.ObdSettingsRepository
+import com.nodrex.carservice.util.AppLogger
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 class CarCompanionService : CompanionDeviceService() {
 
-    override fun onDeviceAppeared(associationInfo: android.companion.AssociationInfo) {
-        com.nodrex.carservice.util.AppLogger.log("CarCompanionService: Device connected ($associationInfo)")
-        val serviceIntent = Intent(this, CarAutomationService::class.java)
-        ContextCompat.startForegroundService(this, serviceIntent)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    override fun onDeviceAppeared(associationInfo: AssociationInfo) {
+        AppLogger.log("CarCompanionService: Device connected ($associationInfo)")
+        scope.launch {
+            val settings = ObdSettingsRepository(applicationContext).settingsFlow.first()
+            if (!settings.isServiceEnabled) {
+                AppLogger.log("CarCompanionService: Master service switch is OFF -> ignoring device connection")
+                return@launch
+            }
+            val serviceIntent = Intent(this@CarCompanionService, CarAutomationService::class.java)
+            ContextCompat.startForegroundService(this@CarCompanionService, serviceIntent)
+        }
     }
 
-        override fun onDeviceDisappeared(associationInfo: android.companion.AssociationInfo) {
-        com.nodrex.carservice.util.AppLogger.log("CarCompanionService: Device disconnected ($associationInfo)")
-        
-        // Pause Media
-        try {
-            val audioManager = getSystemService(android.content.Context.AUDIO_SERVICE) as android.media.AudioManager
-            audioManager.dispatchMediaKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_MEDIA_PAUSE))
-            audioManager.dispatchMediaKeyEvent(android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_MEDIA_PAUSE))
-            com.nodrex.carservice.util.AppLogger.log("CarCompanionService: Paused media playback via AudioManager")
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
+    override fun onDeviceDisappeared(associationInfo: AssociationInfo) {
+        AppLogger.log("CarCompanionService: Device disconnected ($associationInfo)")
 
-        // Return to Home Screen (Simulate closing Waze)
-        try {
-            val homeIntent = Intent(Intent.ACTION_MAIN).apply {
-                addCategory(Intent.CATEGORY_HOME)
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK
+        scope.launch {
+            val settings = ObdSettingsRepository(applicationContext).settingsFlow.first()
+            if (settings.isServiceEnabled && settings.isAutoOpenAppsEnabled) {
+                // Pause Media
+                try {
+                    val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+                    audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PAUSE))
+                    audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
+                    AppLogger.log("CarCompanionService: Paused media playback via AudioManager")
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+
+                // Return to Home Screen (Simulate closing Waze)
+                try {
+                    val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+                        addCategory(Intent.CATEGORY_HOME)
+                        flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                    }
+                    startActivity(homeIntent)
+                    AppLogger.log("CarCompanionService: Returned to home screen")
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            } else {
+                AppLogger.log(
+                    "CarCompanionService: Skipping media pause / home screen on disconnect (serviceEnabled=${settings.isServiceEnabled}, autoOpenApps=${settings.isAutoOpenAppsEnabled})"
+                )
             }
-            startActivity(homeIntent)
-            com.nodrex.carservice.util.AppLogger.log("CarCompanionService: Returned to home screen")
-        } catch (e: Exception) {
-            e.printStackTrace()
-        }
 
-        val serviceIntent = Intent(this, CarAutomationService::class.java)
-        stopService(serviceIntent)
+            val serviceIntent = Intent(this@CarCompanionService, CarAutomationService::class.java)
+            stopService(serviceIntent)
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        scope.cancel()
     }
 }
-
-
-
-

@@ -1,31 +1,129 @@
 package com.nodrex.carservice.screens
 
-import com.nodrex.carservice.viewmodel.BluetoothPickerViewModel
+import android.Manifest
 import android.annotation.SuppressLint
-import androidx.compose.foundation.layout.*
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.IntentSenderRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.ListItem
+import androidx.compose.material3.ListItemDefaults
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.compose.ui.graphics.PathFillType
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.nodrex.carservice.data.ObdSettings
+import com.nodrex.carservice.obd.BatteryHealthLevel
+import com.nodrex.carservice.obd.ObdCheckResult
+import com.nodrex.carservice.util.AppLogger
+import com.nodrex.carservice.viewmodel.BluetoothPickerViewModel
+import java.util.Locale
+
+private val ObdHealthyGreen = Color(0xFF2E7D32)
+private val ObdWarningYellow = Color(0xFFF9A825)
+private val ObdLowRed = Color(0xFFC62828)
+private val ObdCriticalRed = Color(0xFFFF1744)
 
 @SuppressLint("MissingPermission")
 @Composable
 fun CarConnectScreen(viewModel: BluetoothPickerViewModel) {
     val uiState by viewModel.uiState.collectAsState()
+    val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+
     var pendingAssociationAddress by remember { mutableStateOf<String?>(null) }
     var pendingAssociationName by remember { mutableStateOf<String?>(null) }
 
-    val cdmLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
-        contract = androidx.activity.result.contract.ActivityResultContracts.StartIntentSenderForResult()
+    var showLogs by remember { mutableStateOf(false) }
+    var showSettings by remember { mutableStateOf(false) }
+    var showPermissionPrompt by remember { mutableStateOf(false) }
+    var pendingActionAfterPermission by remember { mutableStateOf<(() -> Unit)?>(null) }
+
+    val runtimePermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        if (hasObdRuntimePermissions(context)) {
+            showPermissionPrompt = false
+            viewModel.refreshDevices()
+            pendingActionAfterPermission?.invoke()
+            pendingActionAfterPermission = null
+        } else {
+            showPermissionPrompt = true
+        }
+    }
+
+    val ensurePermissionsThen: (() -> Unit) -> Unit = { action ->
+        if (hasObdRuntimePermissions(context)) {
+            action()
+        } else {
+            pendingActionAfterPermission = action
+            showPermissionPrompt = true
+        }
+    }
+
+    val cdmLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
         if (result.resultCode == android.app.Activity.RESULT_OK) {
             pendingAssociationAddress?.let { address ->
@@ -39,7 +137,9 @@ fun CarConnectScreen(viewModel: BluetoothPickerViewModel) {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                viewModel.refreshDevices()
+                if (hasObdRuntimePermissions(context)) {
+                    viewModel.refreshDevices()
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -60,85 +160,126 @@ fun CarConnectScreen(viewModel: BluetoothPickerViewModel) {
             modifier = Modifier.padding(bottom = 16.dp)
         )
 
-        if (uiState.targetDeviceAddresses.isEmpty()) {
-            Card(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(bottom = 16.dp),
-                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
-            ) {
-                Text(
-                    text = "No vehicle configured yet. Select a device below.",
-                    modifier = Modifier.padding(16.dp),
-                    style = MaterialTheme.typography.bodyLarge
-                )
-            }
-        } else {
-            val selectedDevices = uiState.bondedDevices.filter { 
-                uiState.targetDeviceAddresses.contains(it.address) 
-            }
-            
-            selectedDevices.forEach { device ->
-                val isConnected = uiState.connectedDevices.contains(device.address)
-                Card(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp),
-                    colors = CardDefaults.cardColors(
-                        containerColor = if (isConnected) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceVariant
-                    )
-                ) {
-                    Row(
+        LazyColumn(
+            modifier = Modifier.weight(1f)
+        ) {
+            // Configured Vehicles Section
+            item {
+                if (uiState.targetDeviceAddresses.isEmpty()) {
+                    Card(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
+                            .padding(bottom = 16.dp),
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
                     ) {
-                        Column {
-                            Text(
-                                text = device.name ?: "Unknown Device",
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold
+                        Text(
+                            text = "No vehicle configured yet. Select a device below.",
+                            modifier = Modifier.padding(16.dp),
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                    }
+                } else {
+                    val selectedDevices = uiState.bondedDevices.filter {
+                        uiState.targetDeviceAddresses.contains(it.address)
+                    }
+
+                    selectedDevices.forEach { device ->
+                        val isConnected = uiState.connectedDevices.contains(device.address)
+                        Card(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp),
+                            colors = CardDefaults.cardColors(
+                                containerColor = if (isConnected) {
+                                    MaterialTheme.colorScheme.primaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.surfaceVariant
+                                }
                             )
-                            Text(
-                                text = device.address,
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                        }
-                        
-                        Surface(
-                            shape = MaterialTheme.shapes.small,
-                            color = if (isConnected) MaterialTheme.colorScheme.primary else Color.Gray
                         ) {
-                            Text(
-                                text = if (isConnected) "Connected" else "Idle",
-                                color = if (isConnected) MaterialTheme.colorScheme.onPrimary else Color.White,
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                style = MaterialTheme.typography.labelSmall
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column {
+                                    Text(
+                                        text = device.name ?: "Unknown Device",
+                                        style = MaterialTheme.typography.titleMedium,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = device.address,
+                                        style = MaterialTheme.typography.bodySmall
+                                    )
+                                }
+
+                                Surface(
+                                    shape = MaterialTheme.shapes.small,
+                                    color = if (isConnected) MaterialTheme.colorScheme.primary else Color.Gray
+                                ) {
+                                    Text(
+                                        text = if (isConnected) "Connected" else "Idle",
+                                        color = if (isConnected) MaterialTheme.colorScheme.onPrimary else Color.White,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             }
-        }
 
-        Spacer(modifier = Modifier.height(8.dp))
-        
-        Text(
-            text = "Paired Devices",
-            style = MaterialTheme.typography.titleLarge,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(bottom = 8.dp)
-        )
+            // Manual OBD Check Section
+            item {
+                ManualObdCheckCard(
+                    isScanning = uiState.isObdScanning,
+                    lastResult = uiState.lastObdResult,
+                    lastError = uiState.lastObdError,
+                    onRunCheckClick = {
+                        ensurePermissionsThen {
+                            viewModel.runManualObdCheck()
+                        }
+                    }
+                )
+                Spacer(modifier = Modifier.height(16.dp))
+            }
 
-        LazyColumn(
-            modifier = Modifier.weight(1f)
-        ) {
+            // Paired Devices Header
+            item {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Paired Devices",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (!hasObdRuntimePermissions(context)) {
+                        TextButton(
+                            onClick = {
+                                ensurePermissionsThen {
+                                    viewModel.refreshDevices()
+                                }
+                            }
+                        ) {
+                            Text("Grant Permission")
+                        }
+                    }
+                }
+            }
+
             items(uiState.bondedDevices) { device ->
                 val isSelected = uiState.targetDeviceAddresses.contains(device.address)
                 val isConnected = uiState.connectedDevices.contains(device.address)
-                
+
                 ListItem(
                     headlineContent = { Text(device.name ?: "Unknown Device") },
                     supportingContent = { Text(device.address) },
@@ -146,27 +287,33 @@ fun CarConnectScreen(viewModel: BluetoothPickerViewModel) {
                         Switch(
                             checked = isSelected,
                             onCheckedChange = { isChecking ->
-                                if (isChecking) {
-                                    pendingAssociationAddress = device.address
-                                    pendingAssociationName = device.name
-                                    viewModel.associateCompanionDevice(device.address, device.name) { intentSender ->
-                                        cdmLauncher.launch(
-                                            androidx.activity.result.IntentSenderRequest.Builder(intentSender).build()
-                                        )
+                                ensurePermissionsThen {
+                                    if (isChecking) {
+                                        pendingAssociationAddress = device.address
+                                        pendingAssociationName = device.name
+                                        viewModel.associateCompanionDevice(device.address, device.name) { intentSender ->
+                                            cdmLauncher.launch(
+                                                IntentSenderRequest.Builder(intentSender).build()
+                                            )
+                                        }
+                                    } else {
+                                        viewModel.toggleTargetDevice(device.address, device.name)
                                     }
-                                } else {
-                                    viewModel.toggleTargetDevice(device.address, device.name)
                                 }
                             }
                         )
                     },
                     colors = ListItemDefaults.colors(
-                        containerColor = if (isConnected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f) else Color.Transparent
+                        containerColor = if (isConnected) {
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f)
+                        } else {
+                            Color.Transparent
+                        }
                     )
                 )
                 HorizontalDivider()
             }
-            
+
             item {
                 Spacer(modifier = Modifier.height(24.dp))
                 Text(
@@ -175,26 +322,53 @@ fun CarConnectScreen(viewModel: BluetoothPickerViewModel) {
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.padding(bottom = 12.dp)
                 )
-                
-                FeatureItem(icon = "🎵", title = "Auto-play Spotify", description = "Resumes your music playback the moment you connect.")
-                FeatureItem(icon = "🗺️", title = "Launch Navigation", description = "Automatically opens Waze for easy routing.")
-                FeatureItem(icon = "📱", title = "Wake Screen", description = "Turns on the display so you don't have to unlock your phone.")
-                FeatureItem(icon = "🔦", title = "Shake-to-Flashlight", description = "Shake the phone while connected to toggle the flashlight.")
+
+                FeatureItem(
+                    icon = "🎵",
+                    title = "Auto-play Spotify",
+                    description = "Resumes your music playback the moment you connect."
+                )
+                FeatureItem(
+                    icon = "🗺️",
+                    title = "Launch Navigation",
+                    description = "Automatically opens Waze for easy routing."
+                )
+                FeatureItem(
+                    icon = "📱",
+                    title = "Wake Screen",
+                    description = "Turns on the display so you don't have to unlock your phone."
+                )
+                FeatureItem(
+                    icon = "🔋",
+                    title = "OBD-II Battery & EVAP Monitor",
+                    description = "Monitors 12V battery health and auto-clears EVAP DTCs via ELM327."
+                )
                 Spacer(modifier = Modifier.height(24.dp))
             }
         }
 
-        var showLogs by remember { mutableStateOf(false) }
-
+        // Bottom Action Bar with Start/Stop Service, View Logs, and Settings Button
         Row(
-            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
             Button(
-                onClick = { viewModel.testTriggerAutomation() },
+                onClick = {
+                    ensurePermissionsThen {
+                        viewModel.toggleServiceStartStop()
+                    }
+                },
+                colors = if (uiState.isServiceRunning) {
+                    ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                } else {
+                    ButtonDefaults.buttonColors()
+                },
                 modifier = Modifier.weight(1f)
             ) {
-                Text("Test Trigger")
+                Text(if (uiState.isServiceRunning) "Stop Service" else "Start Service")
             }
             OutlinedButton(
                 onClick = { showLogs = true },
@@ -202,20 +376,455 @@ fun CarConnectScreen(viewModel: BluetoothPickerViewModel) {
             ) {
                 Text("View Logs")
             }
+            IconButton(
+                onClick = {
+                    ensurePermissionsThen {
+                        showSettings = true
+                    }
+                }
+            ) {
+                Icon(
+                    imageVector = rememberSettingsIcon(),
+                    contentDescription = "Settings"
+                )
+            }
         }
 
         if (showLogs) {
             LogBottomSheet(onDismiss = { showLogs = false })
         }
+
+        if (showSettings) {
+            ObdSettingsBottomSheet(
+                settings = uiState.obdSettings,
+                onServiceEnabledChange = { viewModel.setServiceEnabled(it) },
+                onAutoOpenAppsChange = { viewModel.setAutoOpenAppsEnabled(it) },
+                onObdEnabledChange = { viewModel.setObdEnabled(it) },
+                onPollingIntervalMinutesChange = { viewModel.setPollingIntervalMinutes(it) },
+                onCustomPollingIntervalSecondsChange = { viewModel.setCustomPollingIntervalSeconds(it) },
+                onDismiss = { showSettings = false }
+            )
+        }
+
+        if (showPermissionPrompt) {
+            MissingPermissionsDialog(
+                onRequestPermissions = {
+                    showPermissionPrompt = false
+                    runtimePermissionsLauncher.launch(requiredObdPermissions())
+                },
+                onDismiss = {
+                    showPermissionPrompt = false
+                    pendingActionAfterPermission = null
+                }
+            )
+        }
     }
+}
+
+@Composable
+fun ManualObdCheckCard(
+    isScanning: Boolean,
+    lastResult: ObdCheckResult?,
+    lastError: String?,
+    onRunCheckClick: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant
+        )
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+        ) {
+            Text(
+                text = "OBD-II Diagnostics",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "12V Battery Health & EVAP DTC Check",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Button(
+                onClick = onRunCheckClick,
+                enabled = !isScanning,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                if (isScanning) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onPrimary
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text("Scanning OBD-II Adapter...")
+                } else {
+                    Text("Check Engine & Battery Now")
+                }
+            }
+
+            if (lastError != null || lastResult != null) {
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(modifier = Modifier.height(12.dp))
+
+                // Battery Voltage & Estimated % Row
+                val battery = lastResult?.batteryStatus
+                if (battery != null) {
+                    val healthColor = when (battery.healthLevel) {
+                        BatteryHealthLevel.HEALTHY_GREEN -> ObdHealthyGreen
+                        BatteryHealthLevel.WARNING_YELLOW -> ObdWarningYellow
+                        BatteryHealthLevel.LOW_RED -> ObdLowRed
+                        BatteryHealthLevel.CRITICAL_FLASHING_RED -> ObdCriticalRed
+                    }
+                    val formattedVoltage = String.format(Locale.US, "%.1fV", battery.voltage)
+                    val chargingTag = if (battery.isCharging) " • Charging" else ""
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Battery Status",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Surface(
+                            shape = MaterialTheme.shapes.small,
+                            color = healthColor.copy(alpha = 0.2f),
+                            border = BorderStroke(1.dp, healthColor)
+                        ) {
+                            Text(
+                                text = "$formattedVoltage (${battery.estimatedPercent}%)$chargingTag",
+                                color = healthColor,
+                                fontWeight = FontWeight.Bold,
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
+                // EVAP Status Row
+                val evapText = formatEvapStatusText(lastResult, lastError)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "EVAP Status",
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = evapText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (lastError != null) {
+                            MaterialTheme.colorScheme.error
+                        } else {
+                            MaterialTheme.colorScheme.onSurface
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+private fun formatEvapStatusText(result: ObdCheckResult?, errorMessage: String?): String {
+    if (errorMessage != null) {
+        return "Adapter not connected"
+    }
+    if (result == null) {
+        return "Not scanned yet"
+    }
+
+    val evapDtcs = result.detectedDtcs.filter { dtc ->
+        val num = dtc.removePrefix("P").toIntOrNull()
+        dtc.startsWith("P0", ignoreCase = true) && num != null && num in 440..457
+    }
+
+    return when {
+        result.evapCodesCleared && evapDtcs.size == 1 -> "EVAP code ${evapDtcs.first()} cleared"
+        result.evapCodesCleared && evapDtcs.isNotEmpty() -> "EVAP codes ${evapDtcs.joinToString()} cleared"
+        result.evapCodesCleared -> "EVAP codes cleared"
+        evapDtcs.isNotEmpty() -> "EVAP code ${evapDtcs.joinToString()} detected"
+        else -> "No EVAP issues"
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@Composable
+fun ObdSettingsBottomSheet(
+    settings: ObdSettings,
+    onServiceEnabledChange: (Boolean) -> Unit,
+    onAutoOpenAppsChange: (Boolean) -> Unit,
+    onObdEnabledChange: (Boolean) -> Unit,
+    onPollingIntervalMinutesChange: (Int) -> Unit,
+    onCustomPollingIntervalSecondsChange: (Int?) -> Unit,
+    onDismiss: () -> Unit
+) {
+    // Only 2, 3, or 5 minutes presets as requested
+    val intervalOptions = listOf(2, 3, 5)
+    var customSecondsInput by remember(settings.customPollingIntervalSeconds) {
+        mutableStateOf(settings.customPollingIntervalSeconds?.toString() ?: "")
+    }
+
+    ModalBottomSheet(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 32.dp)
+        ) {
+            Text(
+                text = "Service & OBD-II Settings",
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold
+            )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // 1. Master Service Toggle
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Enable Car Service",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Master switch for all car automation and background monitoring. When OFF, connecting to your car will not start the service or open apps.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = settings.isServiceEnabled,
+                    onCheckedChange = onServiceEnabledChange
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            HorizontalDivider()
+            Spacer(modifier = Modifier.height(16.dp))
+
+            val subControlsEnabled = settings.isServiceEnabled
+            val subControlsAlpha = if (subControlsEnabled) 1f else 0.45f
+
+            // 2. Auto-open Spotify & Waze Toggle
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(subControlsAlpha),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Auto-Open Spotify & Waze",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Automatically wake screen, play Spotify, and launch Waze when your car connects.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = settings.isAutoOpenAppsEnabled,
+                    onCheckedChange = onAutoOpenAppsChange,
+                    enabled = subControlsEnabled
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            HorizontalDivider()
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // 3. OBD Auto-Check Toggle
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(subControlsAlpha),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Enable OBD-II Monitoring",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Automatically check 12V battery and EVAP codes while connected to your vehicle.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = settings.isObdEnabled,
+                    onCheckedChange = onObdEnabledChange,
+                    enabled = subControlsEnabled
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            HorizontalDivider()
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // 4. Polling Interval Control (2, 3, or 5 minutes + manual seconds input)
+            val pollingControlsEnabled = settings.isServiceEnabled && settings.isObdEnabled
+            val pollingAlpha = if (pollingControlsEnabled) 1f else 0.45f
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(pollingAlpha)
+            ) {
+                Text(
+                    text = "Polling Interval: ${settings.effectiveIntervalDisplay}",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = "Select 2, 3, or 5 minutes, or enter a custom interval in seconds.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    intervalOptions.forEach { minutes ->
+                        val isSelected = settings.customPollingIntervalSeconds == null &&
+                            settings.pollingIntervalMinutes == minutes
+                        FilterChip(
+                            selected = isSelected,
+                            onClick = {
+                                customSecondsInput = ""
+                                onPollingIntervalMinutesChange(minutes)
+                            },
+                            enabled = pollingControlsEnabled,
+                            label = { Text("$minutes min") }
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+
+                OutlinedTextField(
+                    value = customSecondsInput,
+                    onValueChange = { raw ->
+                        val digitsOnly = raw.filter { it.isDigit() }
+                        customSecondsInput = digitsOnly
+                        val parsedSeconds = digitsOnly.toIntOrNull()
+                        if (parsedSeconds != null && parsedSeconds > 0) {
+                            onCustomPollingIntervalSecondsChange(parsedSeconds)
+                        } else if (digitsOnly.isEmpty()) {
+                            onCustomPollingIntervalSecondsChange(null)
+                        }
+                    },
+                    enabled = pollingControlsEnabled,
+                    singleLine = true,
+                    label = { Text("Custom Interval (seconds)") },
+                    placeholder = { Text("e.g. 30") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+    }
+}
+
+@Composable
+fun MissingPermissionsDialog(
+    onRequestPermissions: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                text = "Permissions Required",
+                fontWeight = FontWeight.Bold
+            )
+        },
+        text = {
+            Text(
+                text = "Bluetooth Connect (BLUETOOTH_CONNECT) and Notifications (POST_NOTIFICATIONS) permissions are required on Android 15 to scan your OBD-II adapter, list paired devices, and update the foreground status notification."
+            )
+        },
+        confirmButton = {
+            Button(onClick = onRequestPermissions) {
+                Text("Grant Permissions")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Cancel")
+            }
+        }
+    )
+}
+
+private fun hasObdRuntimePermissions(context: Context): Boolean {
+    val hasBluetoothConnect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED
+    } else {
+        true
+    }
+    val hasPostNotifications = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+    } else {
+        true
+    }
+    return hasBluetoothConnect && hasPostNotifications
+}
+
+private fun requiredObdPermissions(): Array<String> {
+    val permissions = mutableListOf<String>()
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        permissions.add(Manifest.permission.BLUETOOTH_CONNECT)
+    }
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        permissions.add(Manifest.permission.POST_NOTIFICATIONS)
+    }
+    return permissions.toTypedArray()
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LogBottomSheet(onDismiss: () -> Unit) {
-    val logs by com.nodrex.carservice.util.AppLogger.logs.collectAsState()
-    val context = androidx.compose.ui.platform.LocalContext.current
-    val clipboardManager = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
+    val logs by AppLogger.logs.collectAsState()
+    val context = LocalContext.current
+    val clipboardManager = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -224,21 +833,23 @@ fun LogBottomSheet(onDismiss: () -> Unit) {
                 .padding(16.dp)
         ) {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("System Logs", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                 Button(onClick = {
                     val logText = logs.joinToString("\n")
-                    val clip = android.content.ClipData.newPlainText("CarConnect Logs", logText)
+                    val clip = ClipData.newPlainText("CarConnect Logs", logText)
                     clipboardManager.setPrimaryClip(clip)
-                    android.widget.Toast.makeText(context, "Logs copied!", android.widget.Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, "Logs copied!", Toast.LENGTH_SHORT).show()
                 }) {
                     Text("Copy All")
                 }
             }
-            
+
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
@@ -255,6 +866,69 @@ fun LogBottomSheet(onDismiss: () -> Unit) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun rememberSettingsIcon(): ImageVector {
+    return remember {
+        ImageVector.Builder(
+            name = "Settings",
+            defaultWidth = 24.dp,
+            defaultHeight = 24.dp,
+            viewportWidth = 24f,
+            viewportHeight = 24f
+        ).path(
+            fill = SolidColor(Color.White),
+            pathFillType = PathFillType.EvenOdd
+        ) {
+            moveTo(19.14f, 12.94f)
+            curveToRelative(0.04f, -0.3f, 0.06f, -0.61f, 0.06f, -0.94f)
+            curveToRelative(0f, -0.32f, -0.02f, -0.64f, -0.07f, -0.94f)
+            lineToRelative(2.03f, -1.58f)
+            curveToRelative(0.18f, -0.14f, 0.23f, -0.41f, 0.12f, -0.61f)
+            lineToRelative(-1.92f, -3.32f)
+            curveToRelative(-0.12f, -0.22f, -0.37f, -0.29f, -0.59f, -0.22f)
+            lineToRelative(-2.39f, 0.96f)
+            curveToRelative(-0.5f, -0.38f, -1.03f, -0.7f, -1.62f, -0.94f)
+            lineToRelative(-0.36f, -2.54f)
+            curveToRelative(-0.04f, -0.24f, -0.24f, -0.41f, -0.48f, -0.41f)
+            horizontalLineToRelative(-3.84f)
+            curveToRelative(-0.24f, 0f, -0.43f, 0.17f, -0.47f, 0.41f)
+            lineToRelative(-0.36f, 2.54f)
+            curveToRelative(-0.59f, 0.24f, -1.13f, 0.57f, -1.62f, 0.94f)
+            lineToRelative(-2.39f, -0.96f)
+            curveToRelative(-0.22f, -0.08f, -0.47f, 0f, -0.59f, 0.22f)
+            lineTo(2.74f, 8.87f)
+            curveToRelative(-0.12f, 0.21f, -0.08f, 0.47f, 0.12f, 0.61f)
+            lineToRelative(2.03f, 1.58f)
+            curveToRelative(-0.05f, 0.3f, -0.09f, 0.63f, -0.09f, 0.94f)
+            curveToRelative(0f, 0.31f, 0.02f, 0.64f, 0.07f, 0.94f)
+            lineToRelative(-2.03f, 1.58f)
+            curveToRelative(-0.18f, 0.14f, -0.23f, 0.41f, -0.12f, 0.61f)
+            lineToRelative(1.92f, 3.32f)
+            curveToRelative(0.12f, 0.22f, 0.37f, 0.29f, 0.59f, 0.22f)
+            lineToRelative(2.39f, -0.96f)
+            curveToRelative(0.5f, 0.38f, 1.03f, 0.7f, 1.62f, 0.94f)
+            lineToRelative(0.36f, 2.54f)
+            curveToRelative(0.05f, 0.24f, 0.24f, 0.41f, 0.48f, 0.41f)
+            horizontalLineToRelative(3.84f)
+            curveToRelative(0.24f, 0f, 0.44f, -0.17f, 0.47f, -0.41f)
+            lineToRelative(0.36f, -2.54f)
+            curveToRelative(0.59f, -0.24f, 1.13f, -0.56f, 1.62f, -0.94f)
+            lineToRelative(2.39f, 0.96f)
+            curveToRelative(0.22f, 0.08f, 0.47f, 0f, 0.59f, -0.22f)
+            lineToRelative(1.92f, -3.32f)
+            curveToRelative(0.12f, -0.22f, 0.07f, -0.47f, -0.12f, -0.61f)
+            lineTo(19.14f, 12.94f)
+            close()
+            moveTo(12f, 15.6f)
+            curveToRelative(-1.98f, 0f, -3.6f, -1.62f, -3.6f, -3.6f)
+            reflectiveCurveToRelative(1.62f, -3.6f, 3.6f, -3.6f)
+            reflectiveCurveToRelative(3.6f, 1.62f, 3.6f, 3.6f)
+            reflectiveCurveTo(13.98f, 15.6f, 12f, 15.6f)
+            close()
+        }.build()
     }
 }
 
@@ -285,5 +959,3 @@ fun FeatureItem(icon: String, title: String, description: String) {
         }
     }
 }
-
-
