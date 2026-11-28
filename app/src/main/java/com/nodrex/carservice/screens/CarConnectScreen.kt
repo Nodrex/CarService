@@ -7,6 +7,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
@@ -68,6 +69,8 @@ import androidx.compose.ui.graphics.vector.path
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
@@ -76,6 +79,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.nodrex.carservice.data.ObdSettings
 import com.nodrex.carservice.obd.BatteryHealthLevel
 import com.nodrex.carservice.obd.ObdCheckResult
+import com.nodrex.carservice.services.CarUnlockAccessibilityService
 import com.nodrex.carservice.util.AppLogger
 import com.nodrex.carservice.viewmodel.BluetoothPickerViewModel
 import java.util.Locale
@@ -401,6 +405,8 @@ fun CarConnectScreen(viewModel: BluetoothPickerViewModel) {
                 onObdEnabledChange = { viewModel.setObdEnabled(it) },
                 onPollingIntervalMinutesChange = { viewModel.setPollingIntervalMinutes(it) },
                 onCustomPollingIntervalSecondsChange = { viewModel.setCustomPollingIntervalSeconds(it) },
+                onAutoUnlockEnabledChange = { viewModel.setAutoUnlockEnabled(it) },
+                onSavedPinChange = { viewModel.setSavedPin(it) },
                 onDismiss = { showSettings = false }
             )
         }
@@ -572,6 +578,8 @@ fun ObdSettingsBottomSheet(
     onObdEnabledChange: (Boolean) -> Unit,
     onPollingIntervalMinutesChange: (Int) -> Unit,
     onCustomPollingIntervalSecondsChange: (Int?) -> Unit,
+    onAutoUnlockEnabledChange: (Boolean) -> Unit,
+    onSavedPinChange: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
     // Only 2, 3, or 5 minutes presets as requested
@@ -579,6 +587,10 @@ fun ObdSettingsBottomSheet(
     var customSecondsInput by remember(settings.customPollingIntervalSeconds) {
         mutableStateOf(settings.customPollingIntervalSeconds?.toString() ?: "")
     }
+    var pinInput by remember(settings.savedPin) {
+        mutableStateOf(settings.savedPin)
+    }
+    var showPinPlainText by remember { mutableStateOf(false) }
 
     ModalBottomSheet(onDismissRequest = onDismiss) {
         Column(
@@ -723,6 +735,97 @@ fun ObdSettingsBottomSheet(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.fillMaxWidth()
                 )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            HorizontalDivider()
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // 4. Auto-PIN Unlock Toggle & PIN Input (saved in DataStore preferences)
+            val context = LocalContext.current
+            val isAccessibilityEnabled = CarUnlockAccessibilityService.isAccessibilityServiceEnabled(context)
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Auto-Unlock Lock Screen",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Automatically enter your PIN to unlock the screen when connecting to your car.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = settings.isAutoUnlockEnabled,
+                    onCheckedChange = onAutoUnlockEnabledChange
+                )
+            }
+
+            if (settings.isAutoUnlockEnabled) {
+                Spacer(modifier = Modifier.height(12.dp))
+
+                OutlinedTextField(
+                    value = pinInput,
+                    onValueChange = { raw ->
+                        val digitsOnly = raw.filter { it.isDigit() }
+                        pinInput = digitsOnly
+                        onSavedPinChange(digitsOnly)
+                    },
+                    singleLine = true,
+                    label = { Text("Lock Screen PIN") },
+                    placeholder = { Text("Enter your PIN") },
+                    visualTransformation = if (showPinPlainText) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    trailingIcon = {
+                        TextButton(onClick = { showPinPlainText = !showPinPlainText }) {
+                            Text(if (showPinPlainText) "Hide" else "Show")
+                        }
+                    },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.NumberPassword),
+                    modifier = Modifier.fillMaxWidth()
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (isAccessibilityEnabled) {
+                            "Accessibility Service: Active"
+                        } else {
+                            "Accessibility Service required to enter PIN"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (isAccessibilityEnabled) {
+                            ObdHealthyGreen
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    OutlinedButton(
+                        onClick = {
+                            context.startActivity(android.content.Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                        }
+                    ) {
+                        Text(if (isAccessibilityEnabled) "Accessibility Settings" else "Enable Service")
+                    }
+                }
             }
         }
     }

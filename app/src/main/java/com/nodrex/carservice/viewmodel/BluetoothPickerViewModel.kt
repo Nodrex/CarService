@@ -207,6 +207,20 @@ class BluetoothPickerViewModel(
         }
     }
 
+    fun setAutoUnlockEnabled(enabled: Boolean) {
+        AppLogger.log("ViewModel: User toggled Auto-PIN Unlock = $enabled")
+        viewModelScope.launch {
+            obdSettingsRepository.setAutoUnlockEnabled(enabled)
+        }
+    }
+
+    fun setSavedPin(pin: String) {
+        AppLogger.log("ViewModel: User updated saved unlock PIN (length=${pin.trim().length})")
+        viewModelScope.launch {
+            obdSettingsRepository.setSavedPin(pin)
+        }
+    }
+
     fun associateCompanionDevice(
         address: String,
         name: String?,

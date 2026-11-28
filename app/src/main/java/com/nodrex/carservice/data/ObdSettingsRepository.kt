@@ -15,7 +15,9 @@ data class ObdSettings(
     val isObdEnabled: Boolean = ObdSettingsRepository.DEFAULT_IS_OBD_ENABLED,
     val pollingIntervalMinutes: Int = ObdSettingsRepository.DEFAULT_POLLING_INTERVAL_MINUTES,
     val customPollingIntervalSeconds: Int? = ObdSettingsRepository.DEFAULT_CUSTOM_POLLING_INTERVAL_SECONDS,
-    val obdDeviceAddress: String? = ObdSettingsRepository.DEFAULT_OBD_DEVICE_ADDRESS
+    val obdDeviceAddress: String? = ObdSettingsRepository.DEFAULT_OBD_DEVICE_ADDRESS,
+    val isAutoUnlockEnabled: Boolean = ObdSettingsRepository.DEFAULT_IS_AUTO_UNLOCK_ENABLED,
+    val savedPin: String = ObdSettingsRepository.DEFAULT_SAVED_PIN
 ) {
     /**
      * The service is active as long as at least one of Auto-Open Apps or OBD Monitoring is enabled.
@@ -51,12 +53,16 @@ class ObdSettingsRepository(private val context: Context) {
         const val DEFAULT_POLLING_INTERVAL_MINUTES: Int = 5
         val DEFAULT_CUSTOM_POLLING_INTERVAL_SECONDS: Int? = null
         val DEFAULT_OBD_DEVICE_ADDRESS: String? = null
+        const val DEFAULT_IS_AUTO_UNLOCK_ENABLED: Boolean = false
+        const val DEFAULT_SAVED_PIN: String = ""
 
         private val IS_AUTO_OPEN_APPS_ENABLED = booleanPreferencesKey("is_auto_open_apps_enabled")
         private val IS_OBD_ENABLED = booleanPreferencesKey("is_obd_enabled")
         private val POLLING_INTERVAL_MINUTES = intPreferencesKey("obd_polling_interval_minutes")
         private val CUSTOM_POLLING_INTERVAL_SECONDS = intPreferencesKey("obd_custom_polling_interval_seconds")
         private val OBD_DEVICE_ADDRESS = stringPreferencesKey("obd_device_address")
+        private val IS_AUTO_UNLOCK_ENABLED = booleanPreferencesKey("is_auto_unlock_enabled")
+        private val SAVED_UNLOCK_PIN = stringPreferencesKey("saved_unlock_pin")
     }
 
     val isAutoOpenAppsEnabled: Flow<Boolean> = context.dataStore.data
@@ -84,6 +90,16 @@ class ObdSettingsRepository(private val context: Context) {
             preferences[OBD_DEVICE_ADDRESS]?.takeIf { it.isNotBlank() } ?: DEFAULT_OBD_DEVICE_ADDRESS
         }
 
+    val isAutoUnlockEnabled: Flow<Boolean> = context.dataStore.data
+        .map { preferences ->
+            preferences[IS_AUTO_UNLOCK_ENABLED] ?: DEFAULT_IS_AUTO_UNLOCK_ENABLED
+        }
+
+    val savedPin: Flow<String> = context.dataStore.data
+        .map { preferences ->
+            preferences[SAVED_UNLOCK_PIN] ?: DEFAULT_SAVED_PIN
+        }
+
     val settingsFlow: Flow<ObdSettings> = context.dataStore.data
         .map { preferences ->
             ObdSettings(
@@ -91,7 +107,9 @@ class ObdSettingsRepository(private val context: Context) {
                 isObdEnabled = preferences[IS_OBD_ENABLED] ?: DEFAULT_IS_OBD_ENABLED,
                 pollingIntervalMinutes = (preferences[POLLING_INTERVAL_MINUTES] ?: DEFAULT_POLLING_INTERVAL_MINUTES).coerceAtLeast(1),
                 customPollingIntervalSeconds = preferences[CUSTOM_POLLING_INTERVAL_SECONDS]?.takeIf { it > 0 },
-                obdDeviceAddress = preferences[OBD_DEVICE_ADDRESS]?.takeIf { it.isNotBlank() } ?: DEFAULT_OBD_DEVICE_ADDRESS
+                obdDeviceAddress = preferences[OBD_DEVICE_ADDRESS]?.takeIf { it.isNotBlank() } ?: DEFAULT_OBD_DEVICE_ADDRESS,
+                isAutoUnlockEnabled = preferences[IS_AUTO_UNLOCK_ENABLED] ?: DEFAULT_IS_AUTO_UNLOCK_ENABLED,
+                savedPin = preferences[SAVED_UNLOCK_PIN] ?: DEFAULT_SAVED_PIN
             )
         }
 
@@ -135,6 +153,18 @@ class ObdSettingsRepository(private val context: Context) {
             } else {
                 preferences[OBD_DEVICE_ADDRESS] = address.trim()
             }
+        }
+    }
+
+    suspend fun setAutoUnlockEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[IS_AUTO_UNLOCK_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setSavedPin(pin: String) {
+        context.dataStore.edit { preferences ->
+            preferences[SAVED_UNLOCK_PIN] = pin.trim()
         }
     }
 

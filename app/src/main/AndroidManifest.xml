@@ -63,6 +63,19 @@
             android:foregroundServiceType="connectedDevice" />
 
         <service
+            android:name=".services.CarUnlockAccessibilityService"
+            android:exported="false"
+            android:label="CarService Auto-PIN Unlocker"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/car_unlock_accessibility_service" />
+        </service>
+
+        <service
             android:name=".services.AutoOpenAppsTileService"
             android:exported="true"
             android:icon="@drawable/ic_tile_auto_apps"

@@ -9,7 +9,9 @@ A modern Android 15 (minSdk 35) automation and vehicle diagnostics application d
 ## ✨ Core Features
 
 - 🔗 **Reliable Background Execution:** Utilizes Android 15's `CompanionDeviceManager` to reliably detect vehicle Bluetooth connections without violating strict background launch restrictions.
-- 🔓 **Automated Workflow:** Employs Full-Screen Intents and WakeLocks to wake the screen and bypass the lock screen when entering the vehicle.
+- 🔓 **Automated Wake & Auto-PIN Unlock:**
+  - Employs Full-Screen Intents, `KeyguardManager`, and WakeLocks to wake the screen immediately when entering the vehicle.
+  - Supports **Auto-PIN Unlock via Accessibility (`CarUnlockAccessibilityService`)**: toggle **"Auto-Unlock Lock Screen"** ON in the in-app Settings and enter your PIN (persisted locally on-device in Preferences DataStore) so the app automatically enters your PIN on the lock screen when connecting to your car.
 - 🗺️ **App Orchestration:** Automatically dispatches media play intents directly to Spotify and brings Waze to the foreground for immediate, hands-free navigation.
 - 🔋 **OBD-II 12V Battery & EVAP Monitoring:**
   - Connects to a paired ELM327 / OBDLink Bluetooth Classic adapter over RFCOMM (`SPP_UUID`) with fast connection and command timeouts.
