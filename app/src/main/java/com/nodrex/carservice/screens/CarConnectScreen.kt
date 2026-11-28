@@ -544,6 +544,25 @@ fun ManualObdCheckCard(
                         }
                     )
                 }
+
+                // Non-EVAP Fault Red Warning Banner
+                if (lastResult?.hasNonEvapFault == true) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.small,
+                        color = ObdCriticalRed.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, ObdCriticalRed)
+                    ) {
+                        Text(
+                            text = "Non-EVAP fault detected: ${lastResult.nonEvapDtcs.joinToString(", ")} — Auto-clear aborted",
+                            color = ObdCriticalRed,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
+                    }
+                }
             }
         }
     }
@@ -557,15 +576,13 @@ private fun formatEvapStatusText(result: ObdCheckResult?, errorMessage: String?)
         return "Not scanned yet"
     }
 
-    val evapDtcs = result.detectedDtcs.filter { dtc ->
-        val num = dtc.removePrefix("P").toIntOrNull()
-        dtc.startsWith("P0", ignoreCase = true) && num != null && num in 440..457
-    }
+    val evapDtcs = result.evapDtcs
 
     return when {
         result.evapCodesCleared && evapDtcs.size == 1 -> "EVAP code ${evapDtcs.first()} cleared"
         result.evapCodesCleared && evapDtcs.isNotEmpty() -> "EVAP codes ${evapDtcs.joinToString()} cleared"
         result.evapCodesCleared -> "EVAP codes cleared"
+        evapDtcs.isNotEmpty() && result.hasNonEvapFault -> "EVAP code ${evapDtcs.joinToString()} (not cleared)"
         evapDtcs.isNotEmpty() -> "EVAP code ${evapDtcs.joinToString()} detected"
         else -> "No EVAP issues"
     }

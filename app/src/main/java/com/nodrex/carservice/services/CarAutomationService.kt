@@ -250,7 +250,7 @@ class CarAutomationService : Service() {
                 onSuccess = { checkResult ->
                     AppLogger.log(
                         "CarAutomationService: OBD check succeeded -> battery=${checkResult.batteryStatus}, " +
-                            "dtcs=${checkResult.detectedDtcs}, evapCleared=${checkResult.evapCodesCleared}"
+                            "evapDtcs=${checkResult.evapDtcs}, nonEvapDtcs=${checkResult.nonEvapDtcs}, evapCleared=${checkResult.evapCodesCleared}"
                     )
                     ObdStatusTracker.onScanSucceeded(checkResult)
                     applyObdCheckResultToNotification(checkResult)
@@ -269,6 +269,26 @@ class CarAutomationService : Service() {
 
     private fun applyObdCheckResultToNotification(result: ObdCheckResult) {
         val battery = result.batteryStatus
+        val hasNonEvapFault = result.hasNonEvapFault
+
+        val batterySuffix = if (battery != null) {
+            val formattedVoltage = String.format(Locale.US, "%.1fV", battery.voltage)
+            " • Battery: $formattedVoltage (${battery.estimatedPercent}%)"
+        } else {
+            ""
+        }
+
+        if (hasNonEvapFault) {
+            val nonEvapText = result.nonEvapDtcs.joinToString(", ")
+            val newContentText = "ENGINE ALERT: $nonEvapText (Not Cleared)$batterySuffix"
+            currentNotificationText = newContentText
+            AppLogger.log(
+                "CarAutomationService: Non-EVAP fault detected ($nonEvapText) -> triggering critical flashing red alert notification"
+            )
+            startCriticalFlashingNotification(newContentText)
+            return
+        }
+
         if (battery == null) {
             AppLogger.log("CarAutomationService: Battery voltage missing from result; preserving previous notification color")
             if (result.evapCodesCleared) {
@@ -287,25 +307,18 @@ class CarAutomationService : Service() {
             "CarAutomationService: Applying notification state -> text='$newContentText', health=${battery.healthLevel}"
         )
 
-        when (battery.healthLevel) {
-            BatteryHealthLevel.HEALTHY_GREEN -> {
-                cancelFlashingJob()
-                currentNotificationColor = COLOR_HEALTHY_GREEN
-                postNotificationUpdate(newContentText, COLOR_HEALTHY_GREEN)
+        if (battery.healthLevel == BatteryHealthLevel.CRITICAL_FLASHING_RED) {
+            startCriticalFlashingNotification(newContentText)
+        } else {
+            cancelFlashingJob()
+            val targetColor = when (battery.healthLevel) {
+                BatteryHealthLevel.HEALTHY_GREEN -> COLOR_HEALTHY_GREEN
+                BatteryHealthLevel.WARNING_YELLOW -> COLOR_WARNING_YELLOW
+                BatteryHealthLevel.LOW_RED -> COLOR_LOW_RED
+                BatteryHealthLevel.CRITICAL_FLASHING_RED -> COLOR_LOW_RED
             }
-            BatteryHealthLevel.WARNING_YELLOW -> {
-                cancelFlashingJob()
-                currentNotificationColor = COLOR_WARNING_YELLOW
-                postNotificationUpdate(newContentText, COLOR_WARNING_YELLOW)
-            }
-            BatteryHealthLevel.LOW_RED -> {
-                cancelFlashingJob()
-                currentNotificationColor = COLOR_LOW_RED
-                postNotificationUpdate(newContentText, COLOR_LOW_RED)
-            }
-            BatteryHealthLevel.CRITICAL_FLASHING_RED -> {
-                startCriticalFlashingNotification(newContentText)
-            }
+            currentNotificationColor = targetColor
+            postNotificationUpdate(newContentText, targetColor)
         }
     }
 

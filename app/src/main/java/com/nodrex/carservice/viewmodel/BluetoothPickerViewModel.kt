@@ -154,7 +154,7 @@ class BluetoothPickerViewModel(
                     onSuccess = { checkResult ->
                         AppLogger.log(
                             "ViewModel: Standalone manual OBD scan succeeded -> battery=${checkResult.batteryStatus}, " +
-                                "dtcs=${checkResult.detectedDtcs}, evapCleared=${checkResult.evapCodesCleared}"
+                                "evapDtcs=${checkResult.evapDtcs}, nonEvapDtcs=${checkResult.nonEvapDtcs}, evapCleared=${checkResult.evapCodesCleared}"
                         )
                         ObdStatusTracker.onScanSucceeded(checkResult)
                     },

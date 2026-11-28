@@ -25,9 +25,12 @@ data class BatteryStatus(
 
 data class ObdCheckResult(
     val batteryStatus: BatteryStatus?,
-    val detectedDtcs: List<String>,
+    val evapDtcs: List<String>,
+    val nonEvapDtcs: List<String>,
     val evapCodesCleared: Boolean
-)
+) {
+    val hasNonEvapFault: Boolean get() = nonEvapDtcs.isNotEmpty()
+}
 
 /**
  * Shared observable state for OBD-II scans so the UI and CarAutomationService stay synchronized.

@@ -25,8 +25,7 @@ import java.util.UUID
 class ObdManager(
     private val context: Context,
     private val targetMacAddress: String? = null,
-    private val namePrefixes: List<String> = DEFAULT_NAME_PREFIXES,
-    private val onlyClearIfSolelyEvapCodes: Boolean = false
+    private val namePrefixes: List<String> = DEFAULT_NAME_PREFIXES
 ) {
 
     companion object {
@@ -135,29 +134,28 @@ class ObdManager(
                 AppLogger.log("ObdManager: WARNING - Could not parse battery voltage from ATRV or PID 0142")
             }
 
-            // 6. EVAP DTC Scan & Auto-Clear
-            AppLogger.log("ObdManager: Scanning stored DTCs (Mode 03)...")
-            val detectedDtcs = readStoredDtcs(inputStream, outputStream)
-            val evapDtcs = detectedDtcs.filter { isEvapDtc(it) }
-            val nonEvapDtcs = detectedDtcs.filterNot { isEvapDtc(it) }
+            // 6. Stored (Mode 03) & Pending (Mode 07) DTC Scan & Strict EVAP-Only Auto-Clear
+            AppLogger.log("ObdManager: Scanning stored DTCs (Mode 03) and pending DTCs (Mode 07)...")
+            val storedDtcs = readStoredDtcs(inputStream, outputStream)
+            val pendingDtcs = readPendingDtcs(inputStream, outputStream)
+            val detectedDtcs = (storedDtcs + pendingDtcs).distinct()
+            val (evapDtcs, nonEvapDtcs) = detectedDtcs.partition { isEvapDtc(it) }
             AppLogger.log(
-                "ObdManager: Mode 03 result -> total=${detectedDtcs.size}, " +
+                "ObdManager: DTC scan result -> total=${detectedDtcs.size} (stored=${storedDtcs.size}, pending=${pendingDtcs.size}), " +
                     "all=${if (detectedDtcs.isEmpty()) "None" else detectedDtcs.joinToString()}, " +
                     "evap=${if (evapDtcs.isEmpty()) "None" else evapDtcs.joinToString()}, " +
                     "nonEvap=${if (nonEvapDtcs.isEmpty()) "None" else nonEvapDtcs.joinToString()}"
             )
 
-            val hasEvapDtc = evapDtcs.isNotEmpty()
-            val hasNonEvapDtc = nonEvapDtcs.isNotEmpty()
-            val shouldClearEvap = hasEvapDtc && (!onlyClearIfSolelyEvapCodes || !hasNonEvapDtc)
-
             var evapCodesCleared = false
-            if (shouldClearEvap) {
-                AppLogger.log("ObdManager: EVAP DTC(s) $evapDtcs detected -> sending Mode 04 (04) to clear DTCs...")
+            if (evapDtcs.isNotEmpty() && nonEvapDtcs.isEmpty()) {
+                AppLogger.log("ObdManager: Solely EVAP DTC(s) $evapDtcs detected (no non-EVAP faults) -> sending Mode 04 (04) to clear DTCs...")
                 evapCodesCleared = clearDtcs(inputStream, outputStream)
                 AppLogger.log("ObdManager: Mode 04 clear confirmation = $evapCodesCleared")
-            } else if (hasEvapDtc) {
-                AppLogger.log("ObdManager: EVAP DTC(s) detected but clear skipped because non-EVAP DTC(s) $nonEvapDtcs are also present")
+            } else if (nonEvapDtcs.isNotEmpty()) {
+                AppLogger.log(
+                    "ObdManager: Non-EVAP DTC(s) $nonEvapDtcs detected -> STRICT GATE: aborting Mode 04 clear and leaving all ECU codes intact"
+                )
             }
 
             val totalElapsed = System.currentTimeMillis() - sessionStartTime
@@ -166,7 +164,8 @@ class ObdManager(
             Result.success(
                 ObdCheckResult(
                     batteryStatus = batteryStatus,
-                    detectedDtcs = detectedDtcs,
+                    evapDtcs = evapDtcs,
+                    nonEvapDtcs = nonEvapDtcs,
                     evapCodesCleared = evapCodesCleared
                 )
             )
@@ -319,6 +318,20 @@ class ObdManager(
         return parseMode03Dtcs(response)
     }
 
+    private suspend fun readPendingDtcs(
+        inputStream: InputStream,
+        outputStream: OutputStream
+    ): List<String> {
+        return try {
+            val response = sendCommand(inputStream, outputStream, "07")
+            AppLogger.log("ObdManager: Mode 07 raw='${response.replace("\n", " | ")}'")
+            parseMode07Dtcs(response)
+        } catch (e: Throwable) {
+            AppLogger.log("ObdManager: Mode 07 pending DTC read failed (${e.message}); continuing with stored DTCs")
+            emptyList()
+        }
+    }
+
     private suspend fun clearDtcs(
         inputStream: InputStream,
         outputStream: OutputStream
@@ -414,12 +427,18 @@ class ObdManager(
         return ((a * 256) + b) / 1000.0f
     }
 
+    internal fun parseMode03Dtcs(response: String): List<String> =
+        parseDtcResponse(response, responseHeader = "43")
+
+    internal fun parseMode07Dtcs(response: String): List<String> =
+        parseDtcResponse(response, responseHeader = "47")
+
     /**
-     * Parses a Mode 03 (`03`) response (after `43` response header) into 5-character DTC strings
+     * Parses a Mode 03 (`43`) or Mode 07 (`47`) response into 5-character DTC strings
      * (e.g., `P0456`). Supports both single-frame (`430104560000`) and ISO 15765-4 CAN
      * multi-frame / spaces-off responses (`43 <count> <DTC1> <DTC2>...` or `43 <DTC1> <DTC2>...`).
      */
-    internal fun parseMode03Dtcs(response: String): List<String> {
+    internal fun parseDtcResponse(response: String, responseHeader: String): List<String> {
         if (response.contains("NO DATA", ignoreCase = true) ||
             response.contains("ERROR", ignoreCase = true) ||
             response.contains("UNABLE TO CONNECT", ignoreCase = true)
@@ -437,15 +456,15 @@ class ObdManager(
 
         val hexPayloadBuilder = StringBuilder()
         for (line in lines) {
-            if (line.length <= 3 && !line.startsWith("43")) continue
+            if (line.length <= 3 && !line.startsWith(responseHeader)) continue
 
-            val index43 = line.indexOf("43")
-            if (index43 != -1) {
-                val after43 = line.substring(index43 + 2)
-                val dtcHex = if (after43.length >= 2 && after43.length % 4 == 2) {
-                    after43.substring(2)
+            val headerIndex = line.indexOf(responseHeader)
+            if (headerIndex != -1) {
+                val afterHeader = line.substring(headerIndex + responseHeader.length)
+                val dtcHex = if (afterHeader.length >= 2 && afterHeader.length % 4 == 2) {
+                    afterHeader.substring(2)
                 } else {
-                    after43
+                    afterHeader
                 }
                 hexPayloadBuilder.append(dtcHex)
             } else if (line.length >= 3 && line[1] in '0'..'9' && line[0] in '0'..'2') {
