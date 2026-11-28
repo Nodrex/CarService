@@ -397,7 +397,6 @@ fun CarConnectScreen(viewModel: BluetoothPickerViewModel) {
         if (showSettings) {
             ObdSettingsBottomSheet(
                 settings = uiState.obdSettings,
-                onServiceEnabledChange = { viewModel.setServiceEnabled(it) },
                 onAutoOpenAppsChange = { viewModel.setAutoOpenAppsEnabled(it) },
                 onObdEnabledChange = { viewModel.setObdEnabled(it) },
                 onPollingIntervalMinutesChange = { viewModel.setPollingIntervalMinutes(it) },
@@ -569,7 +568,6 @@ private fun formatEvapStatusText(result: ObdCheckResult?, errorMessage: String?)
 @Composable
 fun ObdSettingsBottomSheet(
     settings: ObdSettings,
-    onServiceEnabledChange: (Boolean) -> Unit,
     onAutoOpenAppsChange: (Boolean) -> Unit,
     onObdEnabledChange: (Boolean) -> Unit,
     onPollingIntervalMinutesChange: (Int) -> Unit,
@@ -596,45 +594,18 @@ fun ObdSettingsBottomSheet(
                 fontWeight = FontWeight.Bold
             )
 
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Turn off both toggles below to completely disable the car service.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 1. Master Service Toggle
+            // 1. Auto-open Spotify & Waze Toggle
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = "Enable Car Service",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text(
-                        text = "Master switch for all car automation and background monitoring. When OFF, connecting to your car will not start the service or open apps.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                Spacer(modifier = Modifier.width(12.dp))
-                Switch(
-                    checked = settings.isServiceEnabled,
-                    onCheckedChange = onServiceEnabledChange
-                )
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-            HorizontalDivider()
-            Spacer(modifier = Modifier.height(16.dp))
-
-            val subControlsEnabled = settings.isServiceEnabled
-            val subControlsAlpha = if (subControlsEnabled) 1f else 0.45f
-
-            // 2. Auto-open Spotify & Waze Toggle
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .alpha(subControlsAlpha),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -653,8 +624,7 @@ fun ObdSettingsBottomSheet(
                 Spacer(modifier = Modifier.width(12.dp))
                 Switch(
                     checked = settings.isAutoOpenAppsEnabled,
-                    onCheckedChange = onAutoOpenAppsChange,
-                    enabled = subControlsEnabled
+                    onCheckedChange = onAutoOpenAppsChange
                 )
             }
 
@@ -662,11 +632,9 @@ fun ObdSettingsBottomSheet(
             HorizontalDivider()
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 3. OBD Auto-Check Toggle
+            // 2. OBD Auto-Check Toggle
             Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .alpha(subControlsAlpha),
+                modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -685,8 +653,7 @@ fun ObdSettingsBottomSheet(
                 Spacer(modifier = Modifier.width(12.dp))
                 Switch(
                     checked = settings.isObdEnabled,
-                    onCheckedChange = onObdEnabledChange,
-                    enabled = subControlsEnabled
+                    onCheckedChange = onObdEnabledChange
                 )
             }
 
@@ -694,8 +661,8 @@ fun ObdSettingsBottomSheet(
             HorizontalDivider()
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 4. Polling Interval Control (2, 3, or 5 minutes + manual seconds input)
-            val pollingControlsEnabled = settings.isServiceEnabled && settings.isObdEnabled
+            // 3. Polling Interval Control (2, 3, or 5 minutes + manual seconds input)
+            val pollingControlsEnabled = settings.isObdEnabled
             val pollingAlpha = if (pollingControlsEnabled) 1f else 0.45f
 
             Column(
@@ -840,13 +807,21 @@ fun LogBottomSheet(onDismiss: () -> Unit) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text("System Logs", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
-                Button(onClick = {
-                    val logText = logs.joinToString("\n")
-                    val clip = ClipData.newPlainText("CarConnect Logs", logText)
-                    clipboardManager.setPrimaryClip(clip)
-                    Toast.makeText(context, "Logs copied!", Toast.LENGTH_SHORT).show()
-                }) {
-                    Text("Copy All")
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = {
+                        AppLogger.clear()
+                        Toast.makeText(context, "Logs cleared!", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Text("Clear")
+                    }
+                    Button(onClick = {
+                        val logText = logs.joinToString("\n")
+                        val clip = ClipData.newPlainText("CarConnect Logs", logText)
+                        clipboardManager.setPrimaryClip(clip)
+                        Toast.makeText(context, "Logs copied!", Toast.LENGTH_SHORT).show()
+                    }) {
+                        Text("Copy All")
+                    }
                 }
             }
 

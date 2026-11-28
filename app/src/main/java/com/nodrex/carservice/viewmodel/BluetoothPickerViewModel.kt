@@ -169,21 +169,11 @@ class BluetoothPickerViewModel(
         }
     }
 
-    fun setServiceEnabled(enabled: Boolean) {
-        AppLogger.log("ViewModel: User toggled Car Service Enabled = $enabled")
-        viewModelScope.launch {
-            obdSettingsRepository.setServiceEnabled(enabled)
-            if (!enabled && CarAutomationService.isRunning) {
-                AppLogger.log("ViewModel: Stopping active CarAutomationService because master switch was turned OFF")
-                context.stopService(Intent(context, CarAutomationService::class.java))
-            }
-        }
-    }
-
     fun setAutoOpenAppsEnabled(enabled: Boolean) {
         AppLogger.log("ViewModel: User toggled Auto-open Spotify & Waze = $enabled")
         viewModelScope.launch {
             obdSettingsRepository.setAutoOpenAppsEnabled(enabled)
+            checkStopServiceIfBothDisabled()
         }
     }
 
@@ -191,6 +181,15 @@ class BluetoothPickerViewModel(
         AppLogger.log("ViewModel: User toggled OBD-II Monitoring = $enabled")
         viewModelScope.launch {
             obdSettingsRepository.setObdEnabled(enabled)
+            checkStopServiceIfBothDisabled()
+        }
+    }
+
+    private suspend fun checkStopServiceIfBothDisabled() {
+        val current = obdSettingsRepository.settingsFlow.first()
+        if (!current.isAnyFeatureEnabled && CarAutomationService.isRunning) {
+            AppLogger.log("ViewModel: Both Music/Maps and OBD are OFF -> stopping CarAutomationService")
+            context.stopService(Intent(context, CarAutomationService::class.java))
         }
     }
 
@@ -273,8 +272,10 @@ class BluetoothPickerViewModel(
             context.stopService(serviceIntent)
         } else {
             viewModelScope.launch {
-                if (!obdSettingsRepository.isServiceEnabled.first()) {
-                    obdSettingsRepository.setServiceEnabled(true)
+                val current = obdSettingsRepository.settingsFlow.first()
+                if (!current.isAnyFeatureEnabled) {
+                    obdSettingsRepository.setAutoOpenAppsEnabled(true)
+                    obdSettingsRepository.setObdEnabled(true)
                 }
                 AppLogger.log("ViewModel: User pressed Start Service")
                 ContextCompat.startForegroundService(context, serviceIntent)

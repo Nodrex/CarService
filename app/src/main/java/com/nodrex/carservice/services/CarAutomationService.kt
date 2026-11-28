@@ -100,6 +100,7 @@ class CarAutomationService : Service() {
     }
 
     override fun onCreate() {
+        AppLogger.init(applicationContext)
         AppLogger.log("CarAutomationService: Service starting...")
         super.onCreate()
         isRunning = true
@@ -148,13 +149,12 @@ class CarAutomationService : Service() {
                 .distinctUntilChanged()
                 .collectLatest { settings ->
                     AppLogger.log(
-                        "CarAutomationService: Settings updated -> serviceEnabled=${settings.isServiceEnabled}, " +
-                            "autoOpenApps=${settings.isAutoOpenAppsEnabled}, obdEnabled=${settings.isObdEnabled}, " +
-                            "interval=${settings.effectiveIntervalDisplay}"
+                        "CarAutomationService: Settings updated -> autoOpenApps=${settings.isAutoOpenAppsEnabled}, " +
+                            "obdEnabled=${settings.isObdEnabled}, interval=${settings.effectiveIntervalDisplay}"
                     )
 
-                    if (!settings.isServiceEnabled) {
-                        AppLogger.log("CarAutomationService: Master service switch turned OFF -> stopping CarAutomationService")
+                    if (!settings.isAnyFeatureEnabled) {
+                        AppLogger.log("CarAutomationService: Both Music/Maps and OBD are OFF -> stopping CarAutomationService")
                         stopPeriodicObdPollingAndResetNotification()
                         stopSelf()
                         return@collectLatest
@@ -330,8 +330,8 @@ class CarAutomationService : Service() {
     private fun maybeLaunchRouterActivity() {
         scope.launch {
             val settings = obdSettingsRepository.settingsFlow.first()
-            if (!settings.isServiceEnabled) {
-                AppLogger.log("CarAutomationService: Service is disabled -> not launching Spotify/Waze and stopping service")
+            if (!settings.isAnyFeatureEnabled) {
+                AppLogger.log("CarAutomationService: Both Music/Maps and OBD are OFF -> stopping service")
                 stopSelf()
                 return@launch
             }

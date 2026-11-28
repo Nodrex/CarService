@@ -17,6 +17,11 @@ A modern Android 15 (minSdk 35) automation and vehicle diagnostics application d
   - Scans stored Diagnostic Trouble Codes (Mode `03`) and automatically clears EVAP emissions codes (`P0440`–`P0457`) via Mode `04`.
   - Runs periodic background checks while connected to the car (configurable interval in minutes) or on-demand via the **"Check Engine & Battery Now"** button.
 - 🔔 **Dynamic Colorized Status Notification:** Updates the foreground service notification with real-time battery voltage, percentage, EVAP clear status, and health-based colorization (including a 5-second critical red alert flash when battery charge drops below 30%).
+- ⚡ **Quick Settings Tiles & Resizable 2×1 Home Screen Widget:** Control the app directly from the Android notification shade or your phone/tablet home screen without opening the app:
+  - **Music & Maps Tile (Music Note + Map Pin Icon):** Toggles auto-opening Spotify and Waze on vehicle connection (Default: ON).
+  - **OBD-II Monitor Tile (Check Engine + Battery Icon):** Toggles periodic OBD-II battery health and EVAP scanning (Default: ON).
+  - Turning **both** tiles OFF completely disables the background car service.
+  - Includes a **resizable 2×1 Home Screen Widget** (`horizontal|vertical`) that scales cleanly on larger tablet screens.
 - 📋 **Built-in Diagnostic Logs:** Captures detailed in-app logs for Bluetooth pairing, ELM327 AT/OBD command traces, battery health calculations, and DTC scans with one-tap clipboard export.
 - 🎨 **Modern UI/UX:** Built entirely with Jetpack Compose (Material 3), featuring a permissions onboarding flow, manual OBD diagnostic card, configurable OBD settings sheet, dynamic adaptive launcher icons, and a theme-aware splash screen.
 

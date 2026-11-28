@@ -21,11 +21,12 @@ class CarCompanionService : CompanionDeviceService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onDeviceAppeared(associationInfo: AssociationInfo) {
+        AppLogger.init(applicationContext)
         AppLogger.log("CarCompanionService: Device connected ($associationInfo)")
         scope.launch {
             val settings = ObdSettingsRepository(applicationContext).settingsFlow.first()
-            if (!settings.isServiceEnabled) {
-                AppLogger.log("CarCompanionService: Master service switch is OFF -> ignoring device connection")
+            if (!settings.isAnyFeatureEnabled) {
+                AppLogger.log("CarCompanionService: Both Music/Maps and OBD are OFF -> ignoring device connection")
                 return@launch
             }
             val serviceIntent = Intent(this@CarCompanionService, CarAutomationService::class.java)
@@ -34,11 +35,12 @@ class CarCompanionService : CompanionDeviceService() {
     }
 
     override fun onDeviceDisappeared(associationInfo: AssociationInfo) {
+        AppLogger.init(applicationContext)
         AppLogger.log("CarCompanionService: Device disconnected ($associationInfo)")
 
         scope.launch {
             val settings = ObdSettingsRepository(applicationContext).settingsFlow.first()
-            if (settings.isServiceEnabled && settings.isAutoOpenAppsEnabled) {
+            if (settings.isAutoOpenAppsEnabled) {
                 // Pause Media
                 try {
                     val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -62,7 +64,7 @@ class CarCompanionService : CompanionDeviceService() {
                 }
             } else {
                 AppLogger.log(
-                    "CarCompanionService: Skipping media pause / home screen on disconnect (serviceEnabled=${settings.isServiceEnabled}, autoOpenApps=${settings.isAutoOpenAppsEnabled})"
+                    "CarCompanionService: Skipping media pause / home screen on disconnect (autoOpenApps=${settings.isAutoOpenAppsEnabled})"
                 )
             }
 
