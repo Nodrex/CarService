@@ -112,7 +112,11 @@ class ObdMonitoringTileService : BaseSettingTileService() {
         tile.label = "OBD-II Monitor"
         if (settings.isObdEnabled) {
             tile.state = Tile.STATE_ACTIVE
-            tile.subtitle = "Every ${settings.effectiveIntervalDisplay}"
+            tile.subtitle = if (settings.isPeriodicPollingEnabled) {
+                "Every ${settings.effectiveIntervalDisplay}"
+            } else {
+                "Once per trip"
+            }
         } else {
             tile.state = Tile.STATE_INACTIVE
             tile.subtitle = "Off"

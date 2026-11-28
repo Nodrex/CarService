@@ -185,6 +185,13 @@ class BluetoothPickerViewModel(
         }
     }
 
+    fun setPeriodicPollingEnabled(enabled: Boolean) {
+        AppLogger.log("ViewModel: User toggled Periodic OBD Polling = $enabled")
+        viewModelScope.launch {
+            obdSettingsRepository.setPeriodicPollingEnabled(enabled)
+        }
+    }
+
     private suspend fun checkStopServiceIfBothDisabled() {
         val current = obdSettingsRepository.settingsFlow.first()
         if (!current.isAnyFeatureEnabled && CarAutomationService.isRunning) {

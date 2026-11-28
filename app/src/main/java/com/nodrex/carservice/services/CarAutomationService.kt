@@ -58,6 +58,7 @@ class CarAutomationService : Service() {
     private var currentNotificationText: String = DEFAULT_CONTENT_TEXT
     private var currentNotificationColor: Int? = null
     private var isInitialConnectDelayPending: Boolean = true
+    private var hasCompletedInitialObdCheckForSession: Boolean = false
 
     companion object {
         private const val NOTIFICATION_CHANNEL_ID = "CarServiceChannel"
@@ -119,7 +120,20 @@ class CarAutomationService : Service() {
             acquireWakeLock()
         } else if (!isManualObdCheck) {
             // Re-triggered by car connection while already running
+            hasCompletedInitialObdCheckForSession = false
+            isInitialConnectDelayPending = true
             maybeLaunchRouterActivity()
+            scope.launch {
+                val settings = obdSettingsRepository.settingsFlow.first()
+                if (settings.isObdEnabled) {
+                    startObdMonitoring(
+                        isPeriodicPollingEnabled = settings.isPeriodicPollingEnabled,
+                        intervalMs = settings.effectivePollingIntervalMs,
+                        intervalDisplay = settings.effectiveIntervalDisplay,
+                        deviceAddress = settings.obdDeviceAddress
+                    )
+                }
+            }
         }
 
         if (isManualObdCheck) {
@@ -150,7 +164,8 @@ class CarAutomationService : Service() {
                 .collectLatest { settings ->
                     AppLogger.log(
                         "CarAutomationService: Settings updated -> autoOpenApps=${settings.isAutoOpenAppsEnabled}, " +
-                            "obdEnabled=${settings.isObdEnabled}, interval=${settings.effectiveIntervalDisplay}"
+                            "obdEnabled=${settings.isObdEnabled}, periodic=${settings.isPeriodicPollingEnabled}, " +
+                            "interval=${settings.effectiveIntervalDisplay}"
                     )
 
                     if (!settings.isAnyFeatureEnabled) {
@@ -161,7 +176,8 @@ class CarAutomationService : Service() {
                     }
 
                     if (settings.isObdEnabled) {
-                        startPeriodicObdPolling(
+                        startObdMonitoring(
+                            isPeriodicPollingEnabled = settings.isPeriodicPollingEnabled,
                             intervalMs = settings.effectivePollingIntervalMs,
                             intervalDisplay = settings.effectiveIntervalDisplay,
                             deviceAddress = settings.obdDeviceAddress
@@ -174,13 +190,31 @@ class CarAutomationService : Service() {
         }
     }
 
-    private fun startPeriodicObdPolling(
+    private fun startObdMonitoring(
+        isPeriodicPollingEnabled: Boolean,
         intervalMs: Long,
         intervalDisplay: String,
         deviceAddress: String?
     ) {
         pollingJob?.cancel()
         pollingJob = scope.launch {
+            if (!isPeriodicPollingEnabled) {
+                if (hasCompletedInitialObdCheckForSession) {
+                    AppLogger.log("CarAutomationService: Periodic interval check disabled and initial OBD check already completed for this connection -> stopping OBD polling")
+                    return@launch
+                }
+                if (isInitialConnectDelayPending) {
+                    isInitialConnectDelayPending = false
+                    AppLogger.log("CarAutomationService: Waiting ${INITIAL_ECU_BOOT_DELAY_MS / 1000}s for car ECU boot before single OBD scan...")
+                    delay(INITIAL_ECU_BOOT_DELAY_MS)
+                }
+                AppLogger.log("CarAutomationService: Running single one-time OBD check (periodic interval check disabled)...")
+                performSingleObdCheck(deviceAddress)
+                hasCompletedInitialObdCheckForSession = true
+                AppLogger.log("CarAutomationService: Single one-time OBD check finished -> stopping further OBD checks for this connection")
+                return@launch
+            }
+
             if (isInitialConnectDelayPending) {
                 isInitialConnectDelayPending = false
                 AppLogger.log("CarAutomationService: Waiting ${INITIAL_ECU_BOOT_DELAY_MS / 1000}s for car ECU boot before initial OBD scan...")
@@ -189,6 +223,7 @@ class CarAutomationService : Service() {
 
             while (isActive) {
                 performSingleObdCheck(deviceAddress)
+                hasCompletedInitialObdCheckForSession = true
                 val safeIntervalMs = intervalMs.coerceAtLeast(1_000L)
                 AppLogger.log("CarAutomationService: Next periodic OBD poll scheduled in $intervalDisplay (${safeIntervalMs}ms)")
                 delay(safeIntervalMs)
@@ -199,6 +234,7 @@ class CarAutomationService : Service() {
     private fun stopPeriodicObdPollingAndResetNotification() {
         pollingJob?.cancel()
         pollingJob = null
+        hasCompletedInitialObdCheckForSession = false
         cancelFlashingJob()
         currentNotificationText = DEFAULT_CONTENT_TEXT
         currentNotificationColor = null

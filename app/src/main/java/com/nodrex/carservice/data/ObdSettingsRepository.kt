@@ -13,6 +13,7 @@ import kotlinx.coroutines.flow.map
 data class ObdSettings(
     val isAutoOpenAppsEnabled: Boolean = ObdSettingsRepository.DEFAULT_IS_AUTO_OPEN_APPS_ENABLED,
     val isObdEnabled: Boolean = ObdSettingsRepository.DEFAULT_IS_OBD_ENABLED,
+    val isPeriodicPollingEnabled: Boolean = ObdSettingsRepository.DEFAULT_IS_PERIODIC_POLLING_ENABLED,
     val pollingIntervalMinutes: Int = ObdSettingsRepository.DEFAULT_POLLING_INTERVAL_MINUTES,
     val customPollingIntervalSeconds: Int? = ObdSettingsRepository.DEFAULT_CUSTOM_POLLING_INTERVAL_SECONDS,
     val obdDeviceAddress: String? = ObdSettingsRepository.DEFAULT_OBD_DEVICE_ADDRESS,
@@ -43,6 +44,9 @@ data class ObdSettings(
         } else {
             "${pollingIntervalMinutes} min"
         }
+
+    val effectiveModeDisplay: String
+        get() = if (isPeriodicPollingEnabled) effectiveIntervalDisplay else "Once"
 }
 
 class ObdSettingsRepository(private val context: Context) {
@@ -50,6 +54,7 @@ class ObdSettingsRepository(private val context: Context) {
     companion object {
         const val DEFAULT_IS_AUTO_OPEN_APPS_ENABLED: Boolean = true
         const val DEFAULT_IS_OBD_ENABLED: Boolean = true
+        const val DEFAULT_IS_PERIODIC_POLLING_ENABLED: Boolean = true
         const val DEFAULT_POLLING_INTERVAL_MINUTES: Int = 5
         val DEFAULT_CUSTOM_POLLING_INTERVAL_SECONDS: Int? = null
         val DEFAULT_OBD_DEVICE_ADDRESS: String? = null
@@ -58,6 +63,7 @@ class ObdSettingsRepository(private val context: Context) {
 
         private val IS_AUTO_OPEN_APPS_ENABLED = booleanPreferencesKey("is_auto_open_apps_enabled")
         private val IS_OBD_ENABLED = booleanPreferencesKey("is_obd_enabled")
+        private val IS_PERIODIC_POLLING_ENABLED = booleanPreferencesKey("is_periodic_polling_enabled")
         private val POLLING_INTERVAL_MINUTES = intPreferencesKey("obd_polling_interval_minutes")
         private val CUSTOM_POLLING_INTERVAL_SECONDS = intPreferencesKey("obd_custom_polling_interval_seconds")
         private val OBD_DEVICE_ADDRESS = stringPreferencesKey("obd_device_address")
@@ -73,6 +79,11 @@ class ObdSettingsRepository(private val context: Context) {
     val isObdEnabled: Flow<Boolean> = context.dataStore.data
         .map { preferences ->
             preferences[IS_OBD_ENABLED] ?: DEFAULT_IS_OBD_ENABLED
+        }
+
+    val isPeriodicPollingEnabled: Flow<Boolean> = context.dataStore.data
+        .map { preferences ->
+            preferences[IS_PERIODIC_POLLING_ENABLED] ?: DEFAULT_IS_PERIODIC_POLLING_ENABLED
         }
 
     val pollingIntervalMinutes: Flow<Int> = context.dataStore.data
@@ -105,6 +116,7 @@ class ObdSettingsRepository(private val context: Context) {
             ObdSettings(
                 isAutoOpenAppsEnabled = preferences[IS_AUTO_OPEN_APPS_ENABLED] ?: DEFAULT_IS_AUTO_OPEN_APPS_ENABLED,
                 isObdEnabled = preferences[IS_OBD_ENABLED] ?: DEFAULT_IS_OBD_ENABLED,
+                isPeriodicPollingEnabled = preferences[IS_PERIODIC_POLLING_ENABLED] ?: DEFAULT_IS_PERIODIC_POLLING_ENABLED,
                 pollingIntervalMinutes = (preferences[POLLING_INTERVAL_MINUTES] ?: DEFAULT_POLLING_INTERVAL_MINUTES).coerceAtLeast(1),
                 customPollingIntervalSeconds = preferences[CUSTOM_POLLING_INTERVAL_SECONDS]?.takeIf { it > 0 },
                 obdDeviceAddress = preferences[OBD_DEVICE_ADDRESS]?.takeIf { it.isNotBlank() } ?: DEFAULT_OBD_DEVICE_ADDRESS,
@@ -123,6 +135,13 @@ class ObdSettingsRepository(private val context: Context) {
     suspend fun setObdEnabled(enabled: Boolean) {
         context.dataStore.edit { preferences ->
             preferences[IS_OBD_ENABLED] = enabled
+        }
+        notifyExternalSurfaces()
+    }
+
+    suspend fun setPeriodicPollingEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[IS_PERIODIC_POLLING_ENABLED] = enabled
         }
         notifyExternalSurfaces()
     }

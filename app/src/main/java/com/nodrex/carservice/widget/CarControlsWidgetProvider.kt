@@ -88,7 +88,7 @@ class CarControlsWidgetProvider : AppWidgetProvider() {
             )
             views.setTextViewText(
                 R.id.widget_status_obd,
-                if (settings.isObdEnabled) "ON • ${settings.effectiveIntervalDisplay}" else "OFF"
+                if (settings.isObdEnabled) "ON • ${settings.effectiveModeDisplay}" else "OFF"
             )
             views.setOnClickPendingIntent(
                 R.id.widget_tile_obd,

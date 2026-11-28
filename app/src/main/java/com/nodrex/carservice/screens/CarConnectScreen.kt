@@ -403,6 +403,7 @@ fun CarConnectScreen(viewModel: BluetoothPickerViewModel) {
                 settings = uiState.obdSettings,
                 onAutoOpenAppsChange = { viewModel.setAutoOpenAppsEnabled(it) },
                 onObdEnabledChange = { viewModel.setObdEnabled(it) },
+                onPeriodicPollingEnabledChange = { viewModel.setPeriodicPollingEnabled(it) },
                 onPollingIntervalMinutesChange = { viewModel.setPollingIntervalMinutes(it) },
                 onCustomPollingIntervalSecondsChange = { viewModel.setCustomPollingIntervalSeconds(it) },
                 onAutoUnlockEnabledChange = { viewModel.setAutoUnlockEnabled(it) },
@@ -576,6 +577,7 @@ fun ObdSettingsBottomSheet(
     settings: ObdSettings,
     onAutoOpenAppsChange: (Boolean) -> Unit,
     onObdEnabledChange: (Boolean) -> Unit,
+    onPeriodicPollingEnabledChange: (Boolean) -> Unit,
     onPollingIntervalMinutesChange: (Int) -> Unit,
     onCustomPollingIntervalSecondsChange: (Int?) -> Unit,
     onAutoUnlockEnabledChange: (Boolean) -> Unit,
@@ -673,8 +675,40 @@ fun ObdSettingsBottomSheet(
             HorizontalDivider()
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 3. Polling Interval Control (2, 3, or 5 minutes + manual seconds input)
-            val pollingControlsEnabled = settings.isObdEnabled
+            // 3. Periodic Interval Check Toggle & Polling Interval Control (2, 3, or 5 minutes + manual seconds input)
+            val obdMasterEnabled = settings.isObdEnabled
+            val periodicToggleAlpha = if (obdMasterEnabled) 1f else 0.45f
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(periodicToggleAlpha),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Periodic Interval Check",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "When off, checks 12V battery and clears EVAP codes only once after connecting to car Bluetooth, then stops.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = settings.isPeriodicPollingEnabled,
+                    onCheckedChange = onPeriodicPollingEnabledChange,
+                    enabled = obdMasterEnabled
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            val pollingControlsEnabled = settings.isObdEnabled && settings.isPeriodicPollingEnabled
             val pollingAlpha = if (pollingControlsEnabled) 1f else 0.45f
 
             Column(
@@ -683,7 +717,11 @@ fun ObdSettingsBottomSheet(
                     .alpha(pollingAlpha)
             ) {
                 Text(
-                    text = "Polling Interval: ${settings.effectiveIntervalDisplay}",
+                    text = if (settings.isPeriodicPollingEnabled) {
+                        "Polling Interval: ${settings.effectiveIntervalDisplay}"
+                    } else {
+                        "Polling Interval: Once per connection"
+                    },
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.SemiBold
                 )
