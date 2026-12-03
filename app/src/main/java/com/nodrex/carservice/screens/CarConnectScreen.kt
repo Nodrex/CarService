@@ -47,6 +47,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -343,6 +344,11 @@ fun CarConnectScreen(viewModel: BluetoothPickerViewModel) {
                     description = "Turns on the display so you don't have to unlock your phone."
                 )
                 FeatureItem(
+                    icon = "🔊",
+                    title = "Auto Media Volume",
+                    description = "Automatically bumps Bluetooth media volume (90–100%) when your car connects."
+                )
+                FeatureItem(
                     icon = "🔋",
                     title = "OBD-II Battery & EVAP Monitor",
                     description = "Monitors 12V battery health and auto-clears EVAP DTCs via ELM327."
@@ -406,6 +412,8 @@ fun CarConnectScreen(viewModel: BluetoothPickerViewModel) {
                 onPeriodicPollingEnabledChange = { viewModel.setPeriodicPollingEnabled(it) },
                 onPollingIntervalMinutesChange = { viewModel.setPollingIntervalMinutes(it) },
                 onCustomPollingIntervalSecondsChange = { viewModel.setCustomPollingIntervalSeconds(it) },
+                onAutoMediaVolumeEnabledChange = { viewModel.setAutoMediaVolumeEnabled(it) },
+                onAutoMediaVolumePercentChange = { viewModel.setAutoMediaVolumePercent(it) },
                 onAutoUnlockEnabledChange = { viewModel.setAutoUnlockEnabled(it) },
                 onSavedPinChange = { viewModel.setSavedPin(it) },
                 onDismiss = { showSettings = false }
@@ -597,6 +605,8 @@ fun ObdSettingsBottomSheet(
     onPeriodicPollingEnabledChange: (Boolean) -> Unit,
     onPollingIntervalMinutesChange: (Int) -> Unit,
     onCustomPollingIntervalSecondsChange: (Int?) -> Unit,
+    onAutoMediaVolumeEnabledChange: (Boolean) -> Unit,
+    onAutoMediaVolumePercentChange: (Int) -> Unit,
     onAutoUnlockEnabledChange: (Boolean) -> Unit,
     onSavedPinChange: (String) -> Unit,
     onDismiss: () -> Unit
@@ -796,7 +806,69 @@ fun ObdSettingsBottomSheet(
             HorizontalDivider()
             Spacer(modifier = Modifier.height(16.dp))
 
-            // 4. Auto-PIN Unlock Toggle & PIN Input (saved in DataStore preferences)
+            // 4. Auto Bluetooth Media Volume Toggle & Target Level (50%..100%)
+            val volumePresets = listOf(80, 90, 95, 100)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Auto Media Volume",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "Automatically set Bluetooth media volume to ${settings.autoMediaVolumePercent}% when your car connects.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(12.dp))
+                Switch(
+                    checked = settings.isAutoMediaVolumeEnabled,
+                    onCheckedChange = onAutoMediaVolumeEnabledChange
+                )
+            }
+
+            if (settings.isAutoMediaVolumeEnabled) {
+                Spacer(modifier = Modifier.height(10.dp))
+
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    volumePresets.forEach { preset ->
+                        FilterChip(
+                            selected = settings.autoMediaVolumePercent == preset,
+                            onClick = { onAutoMediaVolumePercentChange(preset) },
+                            label = { Text("$preset%") }
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                Slider(
+                    value = settings.autoMediaVolumePercent.toFloat(),
+                    onValueChange = { value ->
+                        val snapped = ((value / 5f).toInt() * 5).coerceIn(50, 100)
+                        if (snapped != settings.autoMediaVolumePercent) {
+                            onAutoMediaVolumePercentChange(snapped)
+                        }
+                    },
+                    valueRange = 50f..100f,
+                    steps = 9,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            HorizontalDivider()
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // 5. Auto-PIN Unlock Toggle & PIN Input (saved in DataStore preferences)
             val context = LocalContext.current
             val isAccessibilityEnabled = CarUnlockAccessibilityService.isAccessibilityServiceEnabled(context)
 

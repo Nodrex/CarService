@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
@@ -38,6 +40,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.Locale
+import kotlin.math.roundToInt
 
 class CarAutomationService : Service() {
 
@@ -52,6 +55,7 @@ class CarAutomationService : Service() {
     private var settingsObserverJob: Job? = null
     private var pollingJob: Job? = null
     private var flashingJob: Job? = null
+    private var volumeJob: Job? = null
     private var isServiceForegroundStarted = false
 
     // Latest notification display state (preserved when OBD checks fail)
@@ -118,10 +122,14 @@ class CarAutomationService : Service() {
             isServiceForegroundStarted = true
             startForegroundServiceWithNotification(shouldCheckAutoLaunch = !isManualObdCheck)
             acquireWakeLock()
+            if (!isManualObdCheck) {
+                applyAutoBluetoothMediaVolume()
+            }
         } else if (!isManualObdCheck) {
             // Re-triggered by car connection while already running
             hasCompletedInitialObdCheckForSession = false
             isInitialConnectDelayPending = true
+            applyAutoBluetoothMediaVolume()
             maybeLaunchRouterActivity()
             scope.launch {
                 val settings = obdSettingsRepository.settingsFlow.first()
@@ -383,6 +391,76 @@ class CarAutomationService : Service() {
         }
     }
 
+    private fun applyAutoBluetoothMediaVolume() {
+        volumeJob?.cancel()
+        volumeJob = scope.launch {
+            try {
+                val settings = obdSettingsRepository.settingsFlow.first()
+                if (!settings.isAutoMediaVolumeEnabled) {
+                    AppLogger.log("CarAutomationService: Auto Media Volume is OFF -> skipping volume adjustment")
+                    return@launch
+                }
+
+                val targetPercent = settings.autoMediaVolumePercent.coerceIn(10, 100)
+                val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+                // Wait up to 4.5s for Bluetooth A2DP media route to finish connecting
+                // so we adjust Bluetooth volume and NEVER blast the phone speaker.
+                var btAudioConnected = hasBluetoothMediaOutput(audioManager)
+                var waitedMs = 0L
+                while (!btAudioConnected && waitedMs < 4_500L && isActive) {
+                    delay(500L)
+                    waitedMs += 500L
+                    btAudioConnected = hasBluetoothMediaOutput(audioManager)
+                }
+
+                if (!btAudioConnected) {
+                    AppLogger.log(
+                        "CarAutomationService: Auto Media Volume skipped after ${waitedMs}ms -> no Bluetooth media (A2DP/BLE) output active (keeping phone speaker unchanged)"
+                    )
+                    return@launch
+                }
+
+                val maxVolume = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+                val targetIndex = ((maxVolume * targetPercent) / 100f).roundToInt().coerceIn(0, maxVolume)
+                val beforeIndex = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+
+                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIndex, 0)
+                val afterFirst = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                AppLogger.log(
+                    "CarAutomationService: Auto Media Volume applied (waited=${waitedMs}ms) -> " +
+                        "target=$targetPercent% ($targetIndex/$maxVolume), before=$beforeIndex/$maxVolume, after=$afterFirst/$maxVolume"
+                )
+
+                // Re-verify once after 1.5s in case Bluetooth Absolute Volume handshake overrides the first call
+                delay(1_500L)
+                if (isActive && hasBluetoothMediaOutput(audioManager)) {
+                    val currentIndex = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    if (currentIndex < targetIndex) {
+                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetIndex, 0)
+                        val afterSecond = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                        AppLogger.log(
+                            "CarAutomationService: Auto Media Volume re-applied after A2DP sync -> " +
+                                "was=$currentIndex/$maxVolume, now=$afterSecond/$maxVolume"
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                AppLogger.log("CarAutomationService: Auto Media Volume error -> ${e::class.simpleName}: ${e.message}")
+            }
+        }
+    }
+
+    private fun hasBluetoothMediaOutput(audioManager: AudioManager): Boolean {
+        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        return outputs.any { device ->
+            device.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                device.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                device.type == AudioDeviceInfo.TYPE_BLE_SPEAKER ||
+                device.type == AudioDeviceInfo.TYPE_BLE_BROADCAST
+        }
+    }
+
     private fun maybeLaunchRouterActivity() {
         scope.launch {
             val settings = obdSettingsRepository.settingsFlow.first()
@@ -459,6 +537,7 @@ class CarAutomationService : Service() {
         isRunning = false
         super.onDestroy()
         cancelFlashingJob()
+        volumeJob?.cancel()
         pollingJob?.cancel()
         settingsObserverJob?.cancel()
         scope.cancel()

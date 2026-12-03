@@ -18,7 +18,9 @@ data class ObdSettings(
     val customPollingIntervalSeconds: Int? = ObdSettingsRepository.DEFAULT_CUSTOM_POLLING_INTERVAL_SECONDS,
     val obdDeviceAddress: String? = ObdSettingsRepository.DEFAULT_OBD_DEVICE_ADDRESS,
     val isAutoUnlockEnabled: Boolean = ObdSettingsRepository.DEFAULT_IS_AUTO_UNLOCK_ENABLED,
-    val savedPin: String = ObdSettingsRepository.DEFAULT_SAVED_PIN
+    val savedPin: String = ObdSettingsRepository.DEFAULT_SAVED_PIN,
+    val isAutoMediaVolumeEnabled: Boolean = ObdSettingsRepository.DEFAULT_IS_AUTO_MEDIA_VOLUME_ENABLED,
+    val autoMediaVolumePercent: Int = ObdSettingsRepository.DEFAULT_AUTO_MEDIA_VOLUME_PERCENT
 ) {
     /**
      * The service is active as long as at least one of Auto-Open Apps or OBD Monitoring is enabled.
@@ -60,6 +62,8 @@ class ObdSettingsRepository(private val context: Context) {
         val DEFAULT_OBD_DEVICE_ADDRESS: String? = null
         const val DEFAULT_IS_AUTO_UNLOCK_ENABLED: Boolean = false
         const val DEFAULT_SAVED_PIN: String = ""
+        const val DEFAULT_IS_AUTO_MEDIA_VOLUME_ENABLED: Boolean = true
+        const val DEFAULT_AUTO_MEDIA_VOLUME_PERCENT: Int = 90
 
         private val IS_AUTO_OPEN_APPS_ENABLED = booleanPreferencesKey("is_auto_open_apps_enabled")
         private val IS_OBD_ENABLED = booleanPreferencesKey("is_obd_enabled")
@@ -69,6 +73,8 @@ class ObdSettingsRepository(private val context: Context) {
         private val OBD_DEVICE_ADDRESS = stringPreferencesKey("obd_device_address")
         private val IS_AUTO_UNLOCK_ENABLED = booleanPreferencesKey("is_auto_unlock_enabled")
         private val SAVED_UNLOCK_PIN = stringPreferencesKey("saved_unlock_pin")
+        private val IS_AUTO_MEDIA_VOLUME_ENABLED = booleanPreferencesKey("is_auto_media_volume_enabled")
+        private val AUTO_MEDIA_VOLUME_PERCENT = intPreferencesKey("auto_media_volume_percent")
     }
 
     val isAutoOpenAppsEnabled: Flow<Boolean> = context.dataStore.data
@@ -121,7 +127,9 @@ class ObdSettingsRepository(private val context: Context) {
                 customPollingIntervalSeconds = preferences[CUSTOM_POLLING_INTERVAL_SECONDS]?.takeIf { it > 0 },
                 obdDeviceAddress = preferences[OBD_DEVICE_ADDRESS]?.takeIf { it.isNotBlank() } ?: DEFAULT_OBD_DEVICE_ADDRESS,
                 isAutoUnlockEnabled = preferences[IS_AUTO_UNLOCK_ENABLED] ?: DEFAULT_IS_AUTO_UNLOCK_ENABLED,
-                savedPin = preferences[SAVED_UNLOCK_PIN] ?: DEFAULT_SAVED_PIN
+                savedPin = preferences[SAVED_UNLOCK_PIN] ?: DEFAULT_SAVED_PIN,
+                isAutoMediaVolumeEnabled = preferences[IS_AUTO_MEDIA_VOLUME_ENABLED] ?: DEFAULT_IS_AUTO_MEDIA_VOLUME_ENABLED,
+                autoMediaVolumePercent = (preferences[AUTO_MEDIA_VOLUME_PERCENT] ?: DEFAULT_AUTO_MEDIA_VOLUME_PERCENT).coerceIn(10, 100)
             )
         }
 
@@ -184,6 +192,18 @@ class ObdSettingsRepository(private val context: Context) {
     suspend fun setSavedPin(pin: String) {
         context.dataStore.edit { preferences ->
             preferences[SAVED_UNLOCK_PIN] = pin.trim()
+        }
+    }
+
+    suspend fun setAutoMediaVolumeEnabled(enabled: Boolean) {
+        context.dataStore.edit { preferences ->
+            preferences[IS_AUTO_MEDIA_VOLUME_ENABLED] = enabled
+        }
+    }
+
+    suspend fun setAutoMediaVolumePercent(percent: Int) {
+        context.dataStore.edit { preferences ->
+            preferences[AUTO_MEDIA_VOLUME_PERCENT] = percent.coerceIn(10, 100)
         }
     }
 

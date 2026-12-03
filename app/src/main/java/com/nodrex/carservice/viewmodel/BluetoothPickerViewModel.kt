@@ -228,6 +228,20 @@ class BluetoothPickerViewModel(
         }
     }
 
+    fun setAutoMediaVolumeEnabled(enabled: Boolean) {
+        AppLogger.log("ViewModel: User toggled Auto Media Volume = $enabled")
+        viewModelScope.launch {
+            obdSettingsRepository.setAutoMediaVolumeEnabled(enabled)
+        }
+    }
+
+    fun setAutoMediaVolumePercent(percent: Int) {
+        AppLogger.log("ViewModel: User set Auto Media Volume target = $percent%")
+        viewModelScope.launch {
+            obdSettingsRepository.setAutoMediaVolumePercent(percent)
+        }
+    }
+
     fun associateCompanionDevice(
         address: String,
         name: String?,
