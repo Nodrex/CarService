@@ -1,11 +1,15 @@
 package com.nodrex.carservice.obd
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothAdapter
 import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.content.ContextCompat
 import com.nodrex.carservice.util.AppLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -58,8 +62,16 @@ class ObdManager(
         val sessionStartTime = System.currentTimeMillis()
         var socket: BluetoothSocket? = null
         try {
+            val hasBtConnect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+            } else true
+            val hasBtScan = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+            } else true
+
             AppLogger.log(
-                "ObdManager: === Starting OBD-II session (targetMac=${overrideMacAddress ?: "Auto-detect"}, prefixes=$namePrefixes) ==="
+                "ObdManager: === Starting OBD-II session (targetMac=${overrideMacAddress ?: "Auto-detect"}, " +
+                    "prefixes=$namePrefixes, permConnect=$hasBtConnect, permScan=$hasBtScan) ==="
             )
 
             val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
@@ -75,6 +87,7 @@ class ObdManager(
                     }
                 )
 
+            AppLogger.log("ObdManager: BluetoothAdapter state=${adapter.state}, isEnabled=${adapter.isEnabled}")
             if (!adapter.isEnabled) {
                 AppLogger.log("ObdManager: ERROR - Bluetooth adapter is currently disabled")
                 return@withContext Result.failure(IllegalStateException("Bluetooth is disabled"))
@@ -92,7 +105,29 @@ class ObdManager(
             } catch (e: SecurityException) {
                 "Unknown (SecurityException: ${e.message})"
             }
-            AppLogger.log("ObdManager: Matched paired OBD device '$safeName' [${device.address}]")
+            val deviceTypeLabel = try {
+                when (device.type) {
+                    BluetoothDevice.DEVICE_TYPE_CLASSIC -> "CLASSIC"
+                    BluetoothDevice.DEVICE_TYPE_LE -> "BLE"
+                    BluetoothDevice.DEVICE_TYPE_DUAL -> "DUAL"
+                    else -> "UNKNOWN(${device.type})"
+                }
+            } catch (_: SecurityException) { "?" }
+            val bondLabel = try {
+                when (device.bondState) {
+                    BluetoothDevice.BOND_BONDED -> "BONDED"
+                    BluetoothDevice.BOND_BONDING -> "BONDING"
+                    BluetoothDevice.BOND_NONE -> "NONE"
+                    else -> "${device.bondState}"
+                }
+            } catch (_: SecurityException) { "?" }
+            val uuidsSummary = try {
+                device.uuids?.joinToString { it.uuid.toString() } ?: "none-cached"
+            } catch (_: SecurityException) { "?" }
+            AppLogger.log(
+                "ObdManager: Matched paired OBD device '$safeName' [${device.address}] " +
+                    "(type=$deviceTypeLabel, bond=$bondLabel, cachedUuids=[$uuidsSummary])"
+            )
 
             try {
                 if (adapter.isDiscovering) {
@@ -174,8 +209,9 @@ class ObdManager(
             throw e
         } catch (e: Throwable) {
             val totalElapsed = System.currentTimeMillis() - sessionStartTime
+            val causeInfo = e.cause?.let { " | cause=${it::class.simpleName}: ${it.message}" } ?: ""
             AppLogger.log(
-                "ObdManager: === OBD-II session FAILED after ${totalElapsed}ms [${e::class.simpleName}: ${e.message}] ==="
+                "ObdManager: === OBD-II session FAILED after ${totalElapsed}ms [${e::class.simpleName}: ${e.message}$causeInfo] ==="
             )
             Result.failure(e)
         } finally {
@@ -351,6 +387,7 @@ class ObdManager(
         command: String,
         timeoutMs: Long = COMMAND_TIMEOUT_MS
     ): String = withContext(Dispatchers.IO) {
+        val cmdStart = System.currentTimeMillis()
         drainInputStream(inputStream)
 
         AppLogger.log("ObdManager: TX >> '$command\\r'")
@@ -359,6 +396,7 @@ class ObdManager(
         outputStream.flush()
 
         val buffer = StringBuilder()
+        var totalBytesRead = 0
         try {
             withTimeout(timeoutMs) {
                 while (isActive) {
@@ -369,6 +407,7 @@ class ObdManager(
                         if (readCount == -1) {
                             throw IOException("Bluetooth stream closed (EOF) while reading response for '$command'")
                         }
+                        totalBytesRead += readCount
                         for (i in 0 until readCount) {
                             val ch = bytes[i].toInt().toChar()
                             if (ch == '>') {
@@ -382,13 +421,16 @@ class ObdManager(
                 }
             }
         } catch (e: TimeoutCancellationException) {
+            val elapsed = System.currentTimeMillis() - cmdStart
             val partial = buffer.toString().replace("\r", "\\r").replace("\n", "\\n")
-            AppLogger.log("ObdManager: RX TIMEOUT (${timeoutMs}ms) on '$command', partial='$partial'")
+            AppLogger.log("ObdManager: RX TIMEOUT (${elapsed}ms/${timeoutMs}ms, bytes=$totalBytesRead) on '$command', partial='$partial'")
             throw IOException("Timed out waiting for '>' prompt on command '$command' (partial: '$partial')", e)
         }
 
+        val elapsed = System.currentTimeMillis() - cmdStart
+        val rawEscaped = buffer.toString().replace("\r", "\\r").replace("\n", "\\n")
         val cleaned = cleanElmResponse(buffer.toString(), command)
-        AppLogger.log("ObdManager: RX << '${cleaned.replace("\n", " | ")}'")
+        AppLogger.log("ObdManager: RX << '${cleaned.replace("\n", " | ")}' (${elapsed}ms, bytes=$totalBytesRead, raw='$rawEscaped')")
         cleaned
     }
 
@@ -473,13 +515,27 @@ class ObdManager(
         }
 
         val payload = hexPayloadBuilder.toString()
+        val decodedPairs = mutableListOf<String>()
         var i = 0
         while (i + 4 <= payload.length) {
             val word = payload.substring(i, i + 4)
             if (word != "0000") {
-                decodeDtcWord(word)?.let { dtcs.add(it) }
+                val decoded = decodeDtcWord(word)
+                if (decoded != null) {
+                    dtcs.add(decoded)
+                    decodedPairs.add("$word->$decoded")
+                } else {
+                    decodedPairs.add("$word->INVALID")
+                }
             }
             i += 4
+        }
+
+        if (lines.isNotEmpty()) {
+            AppLogger.log(
+                "ObdManager: parseDtcResponse(hdr=$responseHeader) -> hexLines=$lines, " +
+                    "payload='$payload', decoded=$decodedPairs"
+            )
         }
 
         return dtcs.toList()

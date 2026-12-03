@@ -360,6 +360,13 @@ class CarAutomationService : Service() {
     @SuppressLint("MissingPermission")
     private fun startForegroundServiceWithNotification(shouldCheckAutoLaunch: Boolean) {
         ensureNotificationChannel()
+        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        val channelImportance = notificationManager.getNotificationChannel(NOTIFICATION_CHANNEL_ID)?.importance
+        AppLogger.log(
+            "CarAutomationService: Starting foreground notification | " +
+                "areNotificationsEnabled=${notificationManager.areNotificationsEnabled()}, " +
+                "channelImportance=$channelImportance, shouldCheckAutoLaunch=$shouldCheckAutoLaunch"
+        )
         val notification = buildNotification(
             contentText = currentNotificationText,
             colorInt = currentNotificationColor

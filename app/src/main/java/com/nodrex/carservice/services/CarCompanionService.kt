@@ -29,8 +29,13 @@ class CarCompanionService : CompanionDeviceService() {
                 AppLogger.log("CarCompanionService: Both Music/Maps and OBD are OFF -> ignoring device connection")
                 return@launch
             }
-            val serviceIntent = Intent(this@CarCompanionService, CarAutomationService::class.java)
-            ContextCompat.startForegroundService(this@CarCompanionService, serviceIntent)
+            try {
+                AppLogger.log("CarCompanionService: Starting CarAutomationService...")
+                val serviceIntent = Intent(this@CarCompanionService, CarAutomationService::class.java)
+                ContextCompat.startForegroundService(this@CarCompanionService, serviceIntent)
+            } catch (e: Exception) {
+                AppLogger.log("CarCompanionService: ERROR starting CarAutomationService -> ${e::class.simpleName}: ${e.message}")
+            }
         }
     }
 
@@ -48,7 +53,7 @@ class CarCompanionService : CompanionDeviceService() {
                     audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PAUSE))
                     AppLogger.log("CarCompanionService: Paused media playback via AudioManager")
                 } catch (e: Exception) {
-                    e.printStackTrace()
+                    AppLogger.log("CarCompanionService: Error pausing media -> ${e::class.simpleName}: ${e.message}")
                 }
 
                 // Return to Home Screen (Simulate closing Waze)
@@ -60,7 +65,7 @@ class CarCompanionService : CompanionDeviceService() {
                     startActivity(homeIntent)
                     AppLogger.log("CarCompanionService: Returned to home screen")
                 } catch (e: Exception) {
-                    e.printStackTrace()
+                    AppLogger.log("CarCompanionService: Error returning to home screen -> ${e::class.simpleName}: ${e.message}")
                 }
             } else {
                 AppLogger.log(

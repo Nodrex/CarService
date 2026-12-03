@@ -1,11 +1,14 @@
 package com.nodrex.carservice.screens
 
+import android.app.AppOpsManager
 import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.os.Process
 import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -97,6 +100,40 @@ class RouterActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        AppLogger.log(
+            "RouterActivity: onResume() | interactive=${pm.isInteractive}, " +
+                "isKeyguardLocked=${km.isKeyguardLocked}, isDeviceLocked=${km.isDeviceLocked}"
+        )
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        AppLogger.log(
+            "RouterActivity: onWindowFocusChanged(hasFocus=$hasFocus) | " +
+                "isKeyguardLocked=${km.isKeyguardLocked}, isDeviceLocked=${km.isDeviceLocked}"
+        )
+    }
+
+    override fun onPause() {
+        AppLogger.log("RouterActivity: onPause()")
+        super.onPause()
+    }
+
+    override fun onStop() {
+        AppLogger.log("RouterActivity: onStop()")
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        AppLogger.log("RouterActivity: onDestroy()")
+        super.onDestroy()
     }
 
     @Suppress("DEPRECATION")
@@ -248,11 +285,13 @@ class RouterActivity : ComponentActivity() {
     }
 
     private fun launchSpotify(openUiActivity: Boolean) {
-        AppLogger.log("RouterActivity: Launching Spotify (openUiActivity=$openUiActivity)...")
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val wasMusicActive = audioManager.isMusicActive
+        AppLogger.log("RouterActivity: Launching Spotify (openUiActivity=$openUiActivity, musicActiveBefore=$wasMusicActive)...")
         try {
-            val audioManager = getSystemService(Context.AUDIO_SERVICE) as android.media.AudioManager
             audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
             audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
+            AppLogger.log("RouterActivity: Dispatched KEYCODE_MEDIA_PLAY via AudioManager")
         } catch (e: Exception) {
             AppLogger.log("RouterActivity: AudioManager media play key error - ${e.message}")
         }
@@ -268,6 +307,7 @@ class RouterActivity : ComponentActivity() {
             `package` = "com.spotify.music"
         }
         sendOrderedBroadcast(upIntent, null)
+        AppLogger.log("RouterActivity: Sent ACTION_MEDIA_BUTTON PLAY broadcasts to com.spotify.music (musicActiveNow=${audioManager.isMusicActive})")
 
         if (!openUiActivity) return
 
@@ -276,38 +316,59 @@ class RouterActivity : ComponentActivity() {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
             }
             if (fallbackIntent != null) {
-                AppLogger.log("RouterActivity: Launching Spotify UI")
+                AppLogger.log("RouterActivity: Launching Spotify UI (component=${fallbackIntent.component})")
                 startActivity(fallbackIntent)
             } else {
-                AppLogger.log("RouterActivity: ERROR - Spotify not found on device!")
+                AppLogger.log("RouterActivity: ERROR - Spotify launch intent is null (not installed or package visibility blocked)")
             }
         } catch (e: Exception) {
-            AppLogger.log("RouterActivity: ERROR launching Spotify - $e")
+            AppLogger.log("RouterActivity: ERROR launching Spotify - ${e::class.simpleName}: ${e.message}")
             e.printStackTrace()
         }
     }
 
     private fun isAppInForeground(packageName: String): Boolean {
         try {
+            val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+            @Suppress("DEPRECATION")
+            val usageAllowed = appOps.unsafeCheckOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(),
+                this.packageName
+            ) == AppOpsManager.MODE_ALLOWED
+
+            if (!usageAllowed) {
+                AppLogger.log("RouterActivity: WARNING - PACKAGE_USAGE_STATS permission is NOT granted; cannot detect foreground app '$packageName'")
+                return false
+            }
+
             val usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as android.app.usage.UsageStatsManager
             val endTime = System.currentTimeMillis()
-            val startTime = endTime - 10000
+            val startTime = endTime - 10_000
             val events = usageStatsManager.queryEvents(startTime, endTime)
             var currentForegroundApp: String? = null
+            val recentResumed = mutableListOf<String>()
             val event = android.app.usage.UsageEvents.Event()
             while (events.hasNextEvent()) {
                 events.getNextEvent(event)
                 if (event.eventType == android.app.usage.UsageEvents.Event.ACTIVITY_RESUMED) {
                     currentForegroundApp = event.packageName
+                    recentResumed.add(event.packageName)
                 } else if (event.eventType == android.app.usage.UsageEvents.Event.ACTIVITY_PAUSED) {
                     if (currentForegroundApp == event.packageName) {
                         currentForegroundApp = null
                     }
                 }
             }
-            return currentForegroundApp == packageName
+            val matched = currentForegroundApp == packageName
+            val audioActive = (getSystemService(Context.AUDIO_SERVICE) as AudioManager).isMusicActive
+            AppLogger.log(
+                "RouterActivity: isAppInForeground($packageName) -> $matched " +
+                    "(detected='${currentForegroundApp ?: "none"}', recentResumed=${recentResumed.takeLast(5)}, musicActive=$audioActive)"
+            )
+            return matched
         } catch (e: Exception) {
-            e.printStackTrace()
+            AppLogger.log("RouterActivity: isAppInForeground($packageName) error -> ${e::class.simpleName}: ${e.message}")
             return false
         }
     }
@@ -319,22 +380,24 @@ class RouterActivity : ComponentActivity() {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
                 `package` = "com.waze"
             }
+            val resolved = deepLinkIntent.resolveActivity(packageManager)
+            AppLogger.log("RouterActivity: Waze deep link resolved=$resolved")
             startActivity(deepLinkIntent)
             AppLogger.log("RouterActivity: Launched Waze via deep link")
         } catch (e: Exception) {
-            AppLogger.log("RouterActivity: Deep link failed (${e.message}), trying package launch intent...")
+            AppLogger.log("RouterActivity: Deep link failed (${e::class.simpleName}: ${e.message}), trying package launch intent...")
             try {
                 val wazeIntent = packageManager.getLaunchIntentForPackage("com.waze")?.apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
                 }
                 if (wazeIntent != null) {
-                    AppLogger.log("RouterActivity: Launching Waze UI")
+                    AppLogger.log("RouterActivity: Launching Waze UI (component=${wazeIntent.component})")
                     startActivity(wazeIntent)
                 } else {
-                    AppLogger.log("RouterActivity: ERROR - Waze not found on device!")
+                    AppLogger.log("RouterActivity: ERROR - Waze launch intent is null (not installed or package visibility blocked)")
                 }
             } catch (ex: Exception) {
-                AppLogger.log("RouterActivity: ERROR launching Waze - $ex")
+                AppLogger.log("RouterActivity: ERROR launching Waze - ${ex::class.simpleName}: ${ex.message}")
                 ex.printStackTrace()
             }
         }

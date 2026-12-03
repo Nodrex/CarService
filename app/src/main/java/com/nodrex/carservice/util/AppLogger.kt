@@ -14,7 +14,8 @@ import java.util.Locale
 object AppLogger {
     private const val TAG = "CarConnectLogs"
     private const val LOG_FILE_NAME = "car_connect_debug.log"
-    private const val MAX_LINES = 1000
+    private const val MAX_LINES = 2000
+    private const val MAX_FILE_BYTES = 512 * 1024L
 
     private val _logs = MutableStateFlow<List<String>>(emptyList())
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
@@ -62,7 +63,7 @@ object AppLogger {
             try {
                 file.appendText("$formattedMessage\n")
                 val currentSize = _logs.value.size
-                if (currentSize >= MAX_LINES && file.length() > 256 * 1024) {
+                if (currentSize >= MAX_LINES && file.length() > MAX_FILE_BYTES) {
                     file.writeText(_logs.value.joinToString("\n") + "\n")
                 }
             } catch (e: Throwable) {

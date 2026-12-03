@@ -1,11 +1,13 @@
 package com.nodrex.carservice.services
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.accessibilityservice.GestureDescription
 import android.app.KeyguardManager
 import android.content.Context
 import android.graphics.Path
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -87,7 +89,15 @@ class CarUnlockAccessibilityService : AccessibilityService() {
         super.onServiceConnected()
         AppLogger.init(applicationContext)
         instance = this
-        AppLogger.log("CarUnlockAccessibilityService: Service connected and ready")
+        val info = serviceInfo
+        val caps = info?.capabilities ?: 0
+        val canGestures = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_PERFORM_GESTURES) != 0
+        val canRetrieveContent = (caps and AccessibilityServiceInfo.CAPABILITY_CAN_RETRIEVE_WINDOW_CONTENT) != 0
+        AppLogger.log(
+            "CarUnlockAccessibilityService: Service connected and ready | " +
+                "device=${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT}), " +
+                "canGestures=$canGestures, canRetrieveContent=$canRetrieveContent, flags=0x${Integer.toHexString(info?.flags ?: 0)}"
+        )
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
@@ -115,11 +125,13 @@ class CarUnlockAccessibilityService : AccessibilityService() {
 
         AppLogger.log(
             "CarUnlockAccessibilityService: === Starting auto-PIN unlock (${pin.length} digits) | " +
+                "device=${Build.MANUFACTURER} ${Build.MODEL} SDK=${Build.VERSION.SDK_INT}, " +
                 "screenInteractive=${powerManager.isInteractive}, " +
                 "isKeyguardLocked=${keyguardManager.isKeyguardLocked}, " +
                 "isDeviceLocked=${keyguardManager.isDeviceLocked}, " +
                 "screen=${displayMetrics.widthPixels}x${displayMetrics.heightPixels} ==="
         )
+        logActiveWindowsSummary("UnlockStart")
 
         if (!keyguardManager.isKeyguardLocked && !keyguardManager.isDeviceLocked) {
             AppLogger.log("CarUnlockAccessibilityService: Device is already unlocked")
@@ -244,6 +256,7 @@ class CarUnlockAccessibilityService : AccessibilityService() {
                 )
             } else {
                 AppLogger.log("CarUnlockAccessibilityService: Enter/OK key not found (device may use auto-confirm or different view ID)")
+                logSystemUiClickableNodes("EnterKeyNotFound")
             }
         } else {
             AppLogger.log("CarUnlockAccessibilityService: Keyguard already dismissed before Enter/OK tap (auto-confirm)")
@@ -258,6 +271,10 @@ class CarUnlockAccessibilityService : AccessibilityService() {
 
         val unlocked = !keyguardManager.isDeviceLocked && !keyguardManager.isKeyguardLocked
         val finalPinEntry = if (!unlocked) describePinEntryState(getAllWindowRoots()) else "dismissed"
+        if (!unlocked) {
+            logActiveWindowsSummary("UnlockFailedFinal")
+            logSystemUiClickableNodes("UnlockFailedFinal")
+        }
         AppLogger.log(
             "CarUnlockAccessibilityService: === Auto-PIN unlock finished -> unlocked=$unlocked " +
                 "(isKeyguardLocked=${keyguardManager.isKeyguardLocked}, isDeviceLocked=${keyguardManager.isDeviceLocked}, " +
@@ -272,11 +289,18 @@ class CarUnlockAccessibilityService : AccessibilityService() {
      */
     private suspend fun waitForPinPadReady(timeoutMs: Long): Boolean {
         var elapsed = 0L
+        var lastSignature = ""
         while (elapsed <= timeoutMs) {
             val roots = getAllWindowRoots()
             val key1 = findDigitNodeWithBounds(roots, '1')
             val key5 = findDigitNodeWithBounds(roots, '5')
             val key9 = findDigitNodeWithBounds(roots, '9')
+
+            val sig = "roots=${roots.size},k1=${key1 != null},k5=${key5 != null},k9=${key9 != null}"
+            if (sig != lastSignature) {
+                AppLogger.log("CarUnlockAccessibilityService: Bouncer poll @ ${elapsed}ms -> $sig")
+                lastSignature = sig
+            }
 
             if (key1 != null && key5 != null && key9 != null) {
                 AppLogger.log(
@@ -488,6 +512,43 @@ class CarUnlockAccessibilityService : AccessibilityService() {
         }
     }
 
+    /**
+     * Logs visible SystemUI nodes with resource IDs (safe: does not log any PIN text values)
+     * so we can inspect exact keyguard bouncer IDs/bounds if unlock fails.
+     */
+    private fun logSystemUiClickableNodes(tag: String) {
+        try {
+            val roots = getAllWindowRoots().filter { it.packageName?.toString() == SYSTEM_UI_PACKAGE }
+            val items = mutableListOf<String>()
+            for (root in roots) {
+                val queue = ArrayDeque<AccessibilityNodeInfo>()
+                queue.add(root)
+                while (queue.isNotEmpty() && items.size < 40) {
+                    val node = queue.removeFirst()
+                    val resId = node.viewIdResourceName
+                    if (node.isVisibleToUser && (!resId.isNullOrBlank() || node.isClickable)) {
+                        val rect = Rect()
+                        node.getBoundsInScreen(rect)
+                        if (!rect.isEmpty) {
+                            val shortId = (resId?.substringAfterLast('/') ?: "noId").replace(Regex("[0-9]"), "X")
+                            val cls = node.className?.toString()?.substringAfterLast('.') ?: "?"
+                            val safeDesc = (node.contentDescription?.toString() ?: "")
+                                .replace(Regex("[0-9]"), "X")
+                                .take(20)
+                            items.add("$shortId($cls,click=${node.isClickable},en=${node.isEnabled},desc='$safeDesc',${rect.toShortString()})")
+                        }
+                    }
+                    for (i in 0 until node.childCount) {
+                        node.getChild(i)?.let { queue.add(it) }
+                    }
+                }
+            }
+            AppLogger.log("CarUnlockAccessibilityService [$tag]: SystemUI nodes (${items.size}) -> ${items.joinToString(", ")}")
+        } catch (e: Throwable) {
+            AppLogger.log("CarUnlockAccessibilityService [$tag]: Failed dumping SystemUI nodes (${e.message})")
+        }
+    }
+
     private fun maskDigit(value: String?, digit: Char): String {
         if (value == null) return "null"
         return value.replace(digit, 'X')
@@ -537,6 +598,9 @@ class CarUnlockAccessibilityService : AccessibilityService() {
         val startY = metrics.heightPixels * 0.82f
         val endY = metrics.heightPixels * 0.25f
 
+        AppLogger.log(
+            "CarUnlockAccessibilityService: Swipe-up coordinates=(${centerX.toInt()}, ${startY.toInt()} -> ${endY.toInt()}, 300ms)"
+        )
         val path = Path().apply {
             moveTo(centerX, startY)
             lineTo(centerX, endY)
@@ -548,6 +612,7 @@ class CarUnlockAccessibilityService : AccessibilityService() {
     }
 
     private suspend fun dispatchGestureAndAwait(gesture: GestureDescription): Boolean {
+        val startMs = System.currentTimeMillis()
         val result = withTimeoutOrNull(GESTURE_CALLBACK_TIMEOUT_MS) {
             suspendCancellableCoroutine<Boolean> { cont ->
                 val dispatched = dispatchGesture(
@@ -558,15 +623,20 @@ class CarUnlockAccessibilityService : AccessibilityService() {
                         }
 
                         override fun onCancelled(gestureDescription: GestureDescription?) {
+                            AppLogger.log("CarUnlockAccessibilityService: dispatchGesture -> onCancelled by OS after ${System.currentTimeMillis() - startMs}ms")
                             if (cont.isActive) cont.resume(false)
                         }
                     },
                     mainHandler
                 )
-                if (!dispatched && cont.isActive) {
-                    cont.resume(false)
+                if (!dispatched) {
+                    AppLogger.log("CarUnlockAccessibilityService: dispatchGesture returned FALSE synchronously")
+                    if (cont.isActive) cont.resume(false)
                 }
             }
+        }
+        if (result == null) {
+            AppLogger.log("CarUnlockAccessibilityService: dispatchGesture callback TIMED OUT after ${GESTURE_CALLBACK_TIMEOUT_MS}ms")
         }
         return result ?: false
     }
