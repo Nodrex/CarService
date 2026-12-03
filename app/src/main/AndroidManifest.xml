@@ -120,8 +120,9 @@
         <activity
             android:name=".screens.RouterActivity"
             android:exported="false"
-            android:theme="@style/Theme.CarService"
+            android:theme="@style/Theme.CarService.Transparent"
             android:excludeFromRecents="true"
+            android:noHistory="true"
             android:taskAffinity=""
             android:launchMode="singleInstance" />
     </application>

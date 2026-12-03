@@ -13,16 +13,24 @@ import androidx.lifecycle.lifecycleScope
 import com.nodrex.carservice.data.ObdSettingsRepository
 import com.nodrex.carservice.services.CarUnlockAccessibilityService
 import com.nodrex.carservice.util.AppLogger
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
+/**
+ * Transparent, no-UI trampoline Activity used solely to wake the screen, request keyguard
+ * dismissal / trigger Auto-PIN unlock, launch Spotify & Waze, and finish immediately.
+ *
+ * CRITICAL: Never launches MainActivity and uses Theme.CarService.Transparent + noHistory + excludeFromRecents
+ * so the CarService UI never appears in the foreground.
+ */
 class RouterActivity : ComponentActivity() {
 
     companion object {
         private const val SPOTIFY_MAX_RETRIES = 3
-        private const val WAZE_MAX_RETRIES = 5
-        private const val RETRY_DELAY_MS = 2500L
+        private const val WAZE_MAX_RETRIES = 3
+        private const val RETRY_DELAY_MS = 2000L
 
         private const val EXTEND_UNLOCK_WAIT_MS = 3500L
         private const val EXTEND_UNLOCK_POLL_INTERVAL_MS = 500L
@@ -31,61 +39,63 @@ class RouterActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         AppLogger.init(applicationContext)
-        AppLogger.log("RouterActivity: === Screen wake & unlock sequence initiated ===")
+        AppLogger.log("RouterActivity: === Transparent wake & unlock trampoline started ===")
 
         turnScreenOnImmediate()
 
         lifecycleScope.launch {
-            waitForExtendUnlockAndAutoPin()
+            try {
+                waitForExtendUnlockAndAutoPin()
 
-            val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-            val isCurrentlyUnlocked = !keyguardManager.isDeviceLocked && !keyguardManager.isKeyguardLocked
+                val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                val isCurrentlyUnlocked = !keyguardManager.isDeviceLocked && !keyguardManager.isKeyguardLocked
+                AppLogger.log(
+                    "RouterActivity: Post-unlock status -> unlocked=$isCurrentlyUnlocked " +
+                        "(isKeyguardLocked=${keyguardManager.isKeyguardLocked}, isDeviceLocked=${keyguardManager.isDeviceLocked})"
+                )
 
-            var spotifyStarted = false
-            if (isCurrentlyUnlocked) {
-                for (i in 1..SPOTIFY_MAX_RETRIES) {
-                    launchSpotify(openUiActivity = true)
-                    delay(RETRY_DELAY_MS)
-                    if (isAppInForeground("com.spotify.music")) {
-                        spotifyStarted = true
-                        AppLogger.log("RouterActivity: Spotify successfully launched on try $i")
-                        break
+                if (isCurrentlyUnlocked) {
+                    // Phone is unlocked: launch Spotify & Waze with verification retries
+                    for (i in 1..SPOTIFY_MAX_RETRIES) {
+                        launchSpotify(openUiActivity = true)
+                        delay(RETRY_DELAY_MS)
+                        if (isAppInForeground("com.spotify.music")) {
+                            AppLogger.log("RouterActivity: Spotify successfully launched on try $i")
+                            break
+                        }
+                        AppLogger.log("RouterActivity: Spotify not detected in foreground, retrying ($i/$SPOTIFY_MAX_RETRIES)...")
                     }
-                    AppLogger.log("RouterActivity: Spotify not detected in foreground, retrying ($i/$SPOTIFY_MAX_RETRIES)...")
-                }
-            } else {
-                // Device is still locked: start Spotify playback via background media keys ONLY
-                // so Android doesn't pop up the PIN screen over Waze!
-                AppLogger.log("RouterActivity: Device still locked -> starting Spotify playback via background Media Keys (skipping Spotify UI activity)")
-                launchSpotify(openUiActivity = false)
-                spotifyStarted = true
-                delay(800)
-            }
 
-            var wazeStarted = false
-            for (i in 1..WAZE_MAX_RETRIES) {
-                launchWaze()
-                delay(RETRY_DELAY_MS)
-                if (isAppInForeground("com.waze")) {
-                    wazeStarted = true
-                    AppLogger.log("RouterActivity: Waze successfully launched on try $i")
-                    break
-                }
-                AppLogger.log("RouterActivity: Waze not detected in foreground, retrying ($i/$WAZE_MAX_RETRIES)...")
-            }
+                    for (i in 1..WAZE_MAX_RETRIES) {
+                        launchWaze()
+                        delay(RETRY_DELAY_MS)
+                        if (isAppInForeground("com.waze")) {
+                            AppLogger.log("RouterActivity: Waze successfully launched on try $i")
+                            break
+                        }
+                        AppLogger.log("RouterActivity: Waze not detected in foreground, retrying ($i/$WAZE_MAX_RETRIES)...")
+                    }
 
-            if (!spotifyStarted || !wazeStarted) {
-                AppLogger.log("RouterActivity: Failed to launch apps after all retries. Opening CarConnect fallback UI.")
-                val fallbackIntent = Intent(this@RouterActivity, com.nodrex.carservice.MainActivity::class.java).apply {
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+                    // Brief pause so Android completes the Waze activity transition before we close
+                    delay(800)
+                } else {
+                    // Phone is still locked: play Spotify via background media keys ONLY (no Spotify UI)
+                    // and issue a single Waze launch intent, then finish immediately without opening MainActivity!
+                    AppLogger.log(
+                        "RouterActivity: Device still locked -> sending background Spotify Media Play + single Waze launch, " +
+                            "then finishing immediately (never opening MainActivity)"
+                    )
+                    launchSpotify(openUiActivity = false)
+                    delay(500)
+                    launchWaze()
+                    delay(400)
                 }
-                startActivity(fallbackIntent)
+            } finally {
+                AppLogger.log("RouterActivity: === Finishing transparent trampoline Activity ===")
+                if (!isFinishing) {
+                    finish()
+                }
             }
-
-            // Wait before finishing so Android doesn't cancel the activity transition
-            delay(1500)
-            AppLogger.log("RouterActivity: === Sequence complete, finishing RouterActivity ===")
-            finish()
         }
     }
 
@@ -110,8 +120,8 @@ class RouterActivity : ComponentActivity() {
                     PowerManager.SCREEN_BRIGHT_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
                     "CarService::ScreenWakeUpLock"
                 )
-                screenWakeLock.acquire(8_000L)
-                AppLogger.log("RouterActivity: Acquired 8s SCREEN_BRIGHT_WAKE_LOCK to wake display")
+                screenWakeLock.acquire(10_000L)
+                AppLogger.log("RouterActivity: Acquired 10s SCREEN_BRIGHT_WAKE_LOCK to wake display")
             } else {
                 AppLogger.log("RouterActivity: Display is already interactive (screen ON)")
             }
@@ -120,15 +130,6 @@ class RouterActivity : ComponentActivity() {
         }
     }
 
-    /**
-     * 1. Waits up to 3.5 seconds (polling every 500ms) for Android's Extend Unlock (Smart Lock)
-     *    to verify the car's Bluetooth trust.
-     * 2. If the phone is already unlocked by Extend Unlock (`isDeviceLocked == false`), dismisses
-     *    the swipe keyguard cleanly.
-     * 3. If the phone is still security-locked (`isDeviceLocked == true`), requests the PIN pad
-     *    bouncer and triggers [CarUnlockAccessibilityService.attemptAutoPinUnlock] using the PIN
-     *    compiled from `pin.json` (`BuildConfig.DEVICE_PIN`).
-     */
     private suspend fun waitForExtendUnlockAndAutoPin() {
         val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         val initialKeyguardLocked = keyguardManager.isKeyguardLocked
@@ -153,7 +154,7 @@ class RouterActivity : ComponentActivity() {
         }
 
         val canAutoEnterPin = isAutoUnlockEnabled && isPinSaved && isAccessibilityActive
-        val maxExtendUnlockWait = if (canAutoEnterPin) 1500L else EXTEND_UNLOCK_WAIT_MS
+        val maxExtendUnlockWait = if (canAutoEnterPin) 1200L else EXTEND_UNLOCK_WAIT_MS
 
         AppLogger.log(
             "RouterActivity: Waiting up to ${maxExtendUnlockWait}ms for Extend Unlock (canAutoEnterPin=$canAutoEnterPin)..."
@@ -178,17 +179,22 @@ class RouterActivity : ComponentActivity() {
 
         if (!keyguardManager.isDeviceLocked) {
             if (keyguardManager.isKeyguardLocked) {
-                requestKeyguardDismissal(keyguardManager, "ExtendUnlock-Dismiss")
+                val dismissDeferred = requestKeyguardDismissal(keyguardManager, "ExtendUnlock-Dismiss", finishOnFail = false)
                 delay(500)
+                if (!dismissDeferred.isCompleted) {
+                    AppLogger.log("RouterActivity: ExtendUnlock dismiss still pending after 500ms")
+                }
             }
             return
         }
 
         // Device is still security-locked (first unlock required by Android).
         if (canAutoEnterPin) {
-            AppLogger.log("RouterActivity: Device requires first unlock -> bringing up PIN pad and running Auto-PIN Accessibility Service...")
-            requestKeyguardDismissal(keyguardManager, "BringUpPinBouncer")
-            delay(650)
+            AppLogger.log("RouterActivity: Device requires first unlock -> requesting PIN bouncer and invoking CarUnlockAccessibilityService...")
+            requestKeyguardDismissal(keyguardManager, "BringUpPinBouncer", finishOnFail = false)
+            // Small pause for requestDismissKeyguard to begin animating bouncer; CarUnlockAccessibilityService
+            // itself polls up to 3000ms (and swipes up if needed) until PIN keys have valid on-screen bounds.
+            delay(400)
             val unlockedByPin = CarUnlockAccessibilityService.attemptAutoPinUnlock(applicationContext)
             AppLogger.log("RouterActivity: Auto-PIN Accessibility Service result = $unlockedByPin")
         } else {
@@ -196,32 +202,49 @@ class RouterActivity : ComponentActivity() {
                 "RouterActivity: WARNING - Phone requires manual PIN unlock and Auto-PIN is not ready " +
                     "(autoUnlockEnabled=$isAutoUnlockEnabled, pinSaved=$isPinSaved, " +
                     "accessibilityConnected=$isAccessibilityActive). " +
-                    "Skipping requestDismissKeyguard so Waze can still open over the lock screen."
+                    "Skipping requestDismissKeyguard so Waze can launch cleanly without popping up CarService UI."
             )
         }
     }
 
-    private fun requestKeyguardDismissal(keyguardManager: KeyguardManager, stage: String) {
+    private fun requestKeyguardDismissal(
+        keyguardManager: KeyguardManager,
+        stage: String,
+        finishOnFail: Boolean
+    ): CompletableDeferred<Boolean> {
+        val result = CompletableDeferred<Boolean>()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             keyguardManager.requestDismissKeyguard(
                 this,
                 object : KeyguardManager.KeyguardDismissCallback() {
                     override fun onDismissSucceeded() {
                         AppLogger.log("RouterActivity [$stage]: Keyguard dismiss SUCCEEDED (screen fully unlocked)")
+                        result.complete(true)
                     }
 
                     override fun onDismissCancelled() {
                         AppLogger.log("RouterActivity [$stage]: Keyguard dismiss CANCELLED")
+                        result.complete(false)
+                        if (finishOnFail && !isFinishing) {
+                            finish()
+                        }
                     }
 
                     override fun onDismissError() {
                         AppLogger.log(
                             "RouterActivity [$stage]: Keyguard dismiss ERROR (isKeyguardLocked=${keyguardManager.isKeyguardLocked}, isDeviceLocked=${keyguardManager.isDeviceLocked})"
                         )
+                        result.complete(false)
+                        if (finishOnFail && !isFinishing) {
+                            finish()
+                        }
                     }
                 }
             )
+        } else {
+            result.complete(false)
         }
+        return result
     }
 
     private fun launchSpotify(openUiActivity: Boolean) {

@@ -7,6 +7,9 @@ import android.content.Context
 import android.graphics.Path
 import android.graphics.Rect
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
 import android.provider.Settings
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -18,12 +21,24 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 
 class CarUnlockAccessibilityService : AccessibilityService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     companion object {
+        private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
+        private const val BOUNCER_POLL_INTERVAL_MS = 200L
+        private const val BOUNCER_POLL_TIMEOUT_MS = 3_000L
+        private const val INITIAL_BOUNCER_WAIT_MS = 800L
+        private const val TAP_STROKE_DURATION_MS = 70L
+        private const val INTER_DIGIT_DELAY_MS = 270L
+        private const val GESTURE_CALLBACK_TIMEOUT_MS = 1_500L
+
         @Volatile
         private var instance: CarUnlockAccessibilityService? = null
 
@@ -95,79 +110,197 @@ class CarUnlockAccessibilityService : AccessibilityService() {
 
     private suspend fun performUnlockSequence(pin: String): Boolean {
         val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        val displayMetrics = resources.displayMetrics
+
+        AppLogger.log(
+            "CarUnlockAccessibilityService: === Starting auto-PIN unlock (${pin.length} digits) | " +
+                "screenInteractive=${powerManager.isInteractive}, " +
+                "isKeyguardLocked=${keyguardManager.isKeyguardLocked}, " +
+                "isDeviceLocked=${keyguardManager.isDeviceLocked}, " +
+                "screen=${displayMetrics.widthPixels}x${displayMetrics.heightPixels} ==="
+        )
+
         if (!keyguardManager.isKeyguardLocked && !keyguardManager.isDeviceLocked) {
             AppLogger.log("CarUnlockAccessibilityService: Device is already unlocked")
             return true
         }
 
-        AppLogger.log("CarUnlockAccessibilityService: Starting auto-PIN unlock sequence (${pin.length} digits)...")
+        // Step 1: Give requestDismissKeyguard()'s bouncer animation a brief window to appear
+        var bouncerReady = waitForPinPadReady(timeoutMs = INITIAL_BOUNCER_WAIT_MS)
 
-        // Step 1: Check if PIN pad digits are already visible; if not, perform an upward swipe to reveal the PIN pad
-        if (!isPinPadVisible()) {
-            AppLogger.log("CarUnlockAccessibilityService: PIN pad not yet visible -> swiping up on lock screen to reveal bouncer...")
-            performSwipeUpToBouncer()
-            delay(750)
+        // Step 2: If PIN pad isn't ready yet, swipe up on the lock screen and poll up to 3000ms
+        if (!bouncerReady) {
+            AppLogger.log("CarUnlockAccessibilityService: PIN bouncer not visible yet -> dispatching swipe-up gesture...")
+            val swipeCompleted = performSwipeUpToBouncer()
+            AppLogger.log("CarUnlockAccessibilityService: Swipe-up gesture completed=$swipeCompleted -> polling up to ${BOUNCER_POLL_TIMEOUT_MS}ms for PIN keys...")
+            bouncerReady = waitForPinPadReady(timeoutMs = BOUNCER_POLL_TIMEOUT_MS)
         }
 
-        // Step 2: Wait up to 1.5s for the PIN pad or password entry node to appear
-        var roots = getAllWindowRoots()
-        var retries = 0
-        while (!isPinPadVisible(roots) && retries < 5) {
-            delay(300)
-            roots = getAllWindowRoots()
-            retries++
+        // Step 2b: One retry swipe if still not ready (e.g., screen just woke from AOD)
+        if (!bouncerReady) {
+            logActiveWindowsSummary("BouncerNotReadyAfterFirstSwipe")
+            AppLogger.log("CarUnlockAccessibilityService: PIN bouncer still not ready -> retrying swipe-up gesture...")
+            val secondSwipe = performSwipeUpToBouncer()
+            AppLogger.log("CarUnlockAccessibilityService: Retry swipe-up gesture completed=$secondSwipe")
+            bouncerReady = waitForPinPadReady(timeoutMs = 2_000L)
         }
 
-        // Step 3: Enter each digit of the PIN
+        if (!bouncerReady) {
+            logActiveWindowsSummary("BouncerFailedToAppear")
+            AppLogger.log("CarUnlockAccessibilityService: ERROR - PIN pad did not appear within timeout; aborting digit taps")
+            return false
+        }
+
+        // Small settle delay so bouncer slide-in animation finishes and bounds stabilize
+        delay(200)
+
+        val initialPinEntryState = describePinEntryState(getAllWindowRoots())
+        AppLogger.log("CarUnlockAccessibilityService: PIN pad READY! Initial pinEntry -> $initialPinEntryState")
+
+        // Step 3: Tap each digit using real touch coordinates via dispatchGesture()
         var allDigitsEntered = true
         for ((index, digitChar) in pin.withIndex()) {
+            if (!keyguardManager.isKeyguardLocked && !keyguardManager.isDeviceLocked) {
+                AppLogger.log("CarUnlockAccessibilityService: Device unlocked early before Digit #${index + 1}")
+                break
+            }
+
             val currentRoots = getAllWindowRoots()
-            val clicked = clickDigitOnPinPad(currentRoots, digitChar)
-            AppLogger.log("CarUnlockAccessibilityService: Digit #${index + 1} -> clicked=$clicked")
-            if (!clicked) {
+            val match = findDigitNodeWithBounds(currentRoots, digitChar)
+            if (match == null) {
+                AppLogger.log("CarUnlockAccessibilityService: Digit #${index + 1} -> NOT FOUND on PIN pad!")
+                logActiveWindowsSummary("Digit${index + 1}NotFound")
                 allDigitsEntered = false
                 break
             }
-            delay(140)
+
+            val (node, rect) = match
+            val maskedId = maskDigit(node.viewIdResourceName, digitChar)
+            val maskedDesc = maskDigit(node.contentDescription?.toString(), digitChar)
+            val cx = rect.exactCenterX()
+            val cy = rect.exactCenterY()
+
+            // Primary method: real touch gesture via dispatchGesture() on exact node center
+            val gestureSuccess = performTapAt(cx, cy)
+            var fallbackClickUsed = false
+            var tapSucceeded = gestureSuccess
+
+            if (!gestureSuccess) {
+                fallbackClickUsed = true
+                tapSucceeded = performAccessibilityClickFallback(node)
+            }
+
+            delay(INTER_DIGIT_DELAY_MS)
+
+            val postPinEntryState = describePinEntryState(getAllWindowRoots())
+            AppLogger.log(
+                "CarUnlockAccessibilityService: Digit #${index + 1} -> " +
+                    "pkg=${node.packageName}, resId=$maskedId, cls=${node.className}, " +
+                    "desc='$maskedDesc', bounds=[${rect.left},${rect.top},${rect.right},${rect.bottom}], " +
+                    "tap=(${cx.toInt()},${cy.toInt()}), gestureOk=$gestureSuccess, " +
+                    "fallbackClick=$fallbackClickUsed, ok=$tapSucceeded | pinEntry: $postPinEntryState"
+            )
+
+            if (!tapSucceeded) {
+                allDigitsEntered = false
+                break
+            }
         }
 
-        // Fallback: If individual digit buttons couldn't be clicked, try setting text on an EditText PIN field
+        // Fallback: Only try EditText ACTION_SET_TEXT if digit buttons couldn't be tapped at all
         if (!allDigitsEntered) {
             val currentRoots = getAllWindowRoots()
             val textSet = trySetPinInEditText(currentRoots, pin)
             if (textSet) {
-                AppLogger.log("CarUnlockAccessibilityService: Entered PIN directly into EditText field")
+                AppLogger.log("CarUnlockAccessibilityService: Fallback entered PIN into EditText field")
                 allDigitsEntered = true
             }
         }
 
-        // Step 4: Click Enter / OK button if the lock screen doesn't auto-submit on the last digit
-        delay(250)
+        // Step 4: Tap Enter / OK key via dispatchGesture() if keyguard didn't auto-confirm
+        delay(200)
         if (keyguardManager.isKeyguardLocked || keyguardManager.isDeviceLocked) {
             val currentRoots = getAllWindowRoots()
-            val enterClicked = clickEnterOrConfirmKey(currentRoots)
-            AppLogger.log("CarUnlockAccessibilityService: Clicked Enter/OK key = $enterClicked")
+            val enterMatch = findEnterKeyWithBounds(currentRoots)
+            if (enterMatch != null) {
+                val (enterNode, enterRect) = enterMatch
+                val ecx = enterRect.exactCenterX()
+                val ecy = enterRect.exactCenterY()
+                val enterGestureOk = performTapAt(ecx, ecy)
+                var enterFallback = false
+                var enterOk = enterGestureOk
+                if (!enterGestureOk) {
+                    enterFallback = true
+                    enterOk = performAccessibilityClickFallback(enterNode)
+                }
+                AppLogger.log(
+                    "CarUnlockAccessibilityService: Enter/OK key -> " +
+                        "pkg=${enterNode.packageName}, resId=${enterNode.viewIdResourceName}, " +
+                        "cls=${enterNode.className}, desc='${enterNode.contentDescription}', " +
+                        "bounds=[${enterRect.left},${enterRect.top},${enterRect.right},${enterRect.bottom}], " +
+                        "tap=(${ecx.toInt()},${ecy.toInt()}), gestureOk=$enterGestureOk, " +
+                        "fallbackClick=$enterFallback, ok=$enterOk"
+                )
+            } else {
+                AppLogger.log("CarUnlockAccessibilityService: Enter/OK key not found (device may use auto-confirm or different view ID)")
+            }
+        } else {
+            AppLogger.log("CarUnlockAccessibilityService: Keyguard already dismissed before Enter/OK tap (auto-confirm)")
         }
 
-        // Step 5: Wait up to 1.2s for the keyguard to finish dismissing
+        // Step 5: Poll up to 1.6s for SystemUI keyguard dismissal to complete
         var verifyAttempt = 0
-        while (verifyAttempt < 6 && (keyguardManager.isKeyguardLocked || keyguardManager.isDeviceLocked)) {
+        while (verifyAttempt < 8 && (keyguardManager.isKeyguardLocked || keyguardManager.isDeviceLocked)) {
             delay(200)
             verifyAttempt++
         }
 
         val unlocked = !keyguardManager.isDeviceLocked && !keyguardManager.isKeyguardLocked
+        val finalPinEntry = if (!unlocked) describePinEntryState(getAllWindowRoots()) else "dismissed"
         AppLogger.log(
-            "CarUnlockAccessibilityService: Auto-PIN unlock finished -> unlocked=$unlocked " +
-                "(isKeyguardLocked=${keyguardManager.isKeyguardLocked}, isDeviceLocked=${keyguardManager.isDeviceLocked})"
+            "CarUnlockAccessibilityService: === Auto-PIN unlock finished -> unlocked=$unlocked " +
+                "(isKeyguardLocked=${keyguardManager.isKeyguardLocked}, isDeviceLocked=${keyguardManager.isDeviceLocked}, " +
+                "finalPinEntry=$finalPinEntry) ==="
         )
         return unlocked
+    }
+
+    /**
+     * Polls window roots every 200ms until keyguard PIN pad buttons ('1', '5', '9') are visible
+     * with valid non-empty on-screen bounds.
+     */
+    private suspend fun waitForPinPadReady(timeoutMs: Long): Boolean {
+        var elapsed = 0L
+        while (elapsed <= timeoutMs) {
+            val roots = getAllWindowRoots()
+            val key1 = findDigitNodeWithBounds(roots, '1')
+            val key5 = findDigitNodeWithBounds(roots, '5')
+            val key9 = findDigitNodeWithBounds(roots, '9')
+
+            if (key1 != null && key5 != null && key9 != null) {
+                AppLogger.log(
+                    "CarUnlockAccessibilityService: PIN pad detected at ${elapsed}ms " +
+                        "(k1=${key1.second.toShortString()}, k5=${key5.second.toShortString()}, k9=${key9.second.toShortString()})"
+                )
+                return true
+            }
+            if (elapsed >= timeoutMs) break
+            delay(BOUNCER_POLL_INTERVAL_MS)
+            elapsed += BOUNCER_POLL_INTERVAL_MS
+        }
+        return false
     }
 
     private fun getAllWindowRoots(): List<AccessibilityNodeInfo> {
         val result = mutableListOf<AccessibilityNodeInfo>()
         try {
-            windows?.forEach { window ->
+            // Put SystemUI / Keyguard windows FIRST so we always prioritize lock-screen views
+            val sortedWindows = windows?.sortedByDescending { window ->
+                val pkg = window.root?.packageName?.toString() ?: ""
+                if (pkg == SYSTEM_UI_PACKAGE) 1 else 0
+            }
+            sortedWindows?.forEach { window ->
                 window.root?.let { result.add(it) }
             }
         } catch (_: Throwable) {
@@ -178,16 +311,10 @@ class CarUnlockAccessibilityService : AccessibilityService() {
         return result
     }
 
-    private fun isPinPadVisible(roots: List<AccessibilityNodeInfo> = getAllWindowRoots()): Boolean {
-        return findDigitNode(roots, '1') != null && findDigitNode(roots, '5') != null
-    }
-
-    private fun clickDigitOnPinPad(roots: List<AccessibilityNodeInfo>, digit: Char): Boolean {
-        val node = findDigitNode(roots, digit) ?: return false
-        return clickNodeOrTapBounds(node)
-    }
-
-    private fun findDigitNode(roots: List<AccessibilityNodeInfo>, digit: Char): AccessibilityNodeInfo? {
+    private fun findDigitNodeWithBounds(
+        roots: List<AccessibilityNodeInfo>,
+        digit: Char
+    ): Pair<AccessibilityNodeInfo, Rect>? {
         val digitStr = digit.toString()
         val expectedIdSuffixes = listOf(
             "key$digitStr",
@@ -196,47 +323,174 @@ class CarUnlockAccessibilityService : AccessibilityService() {
             "pin_key_$digitStr"
         )
 
-        for (root in roots) {
-            // 1. Match by viewIdResourceName (e.g. com.android.systemui:id/key1)
-            val byId = findNodeBFS(root) { node ->
-                val resId = node.viewIdResourceName?.lowercase() ?: ""
-                expectedIdSuffixes.any { suffix -> resId.endsWith("/$suffix") || resId.endsWith(":id/$suffix") }
-            }
-            if (byId != null) return byId
+        val metrics = resources.displayMetrics
+        val screenWidth = metrics.widthPixels
+        val screenHeight = metrics.heightPixels
 
-            // 2. Match by exact text or leading digit (e.g. "1" or "2 ABC") or contentDescription
+        fun isValidOnScreenBounds(node: AccessibilityNodeInfo): Rect? {
+            if (!node.isVisibleToUser) return null
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.isEmpty || rect.width() <= 0 || rect.height() <= 0) return null
+            if (rect.exactCenterX() <= 0f || rect.exactCenterY() <= 0f) return null
+            if (rect.exactCenterX() >= screenWidth || rect.exactCenterY() >= screenHeight) return null
+            return rect
+        }
+
+        // Pass 1: Strict viewIdResourceName match inside SystemUI across ALL windows first
+        for (root in roots) {
+            val bySystemUiId = findNodeBFS(root) { node ->
+                val pkg = node.packageName?.toString() ?: ""
+                val resId = node.viewIdResourceName?.lowercase() ?: ""
+                pkg == SYSTEM_UI_PACKAGE &&
+                    expectedIdSuffixes.any { suffix -> resId.endsWith("/$suffix") || resId.endsWith(":id/$suffix") } &&
+                    isValidOnScreenBounds(node) != null
+            }
+            if (bySystemUiId != null) {
+                val rect = isValidOnScreenBounds(bySystemUiId)
+                if (rect != null) return bySystemUiId to rect
+            }
+        }
+
+        // Pass 2: Any package viewIdResourceName match with valid bounds
+        for (root in roots) {
+            val byAnyId = findNodeBFS(root) { node ->
+                val resId = node.viewIdResourceName?.lowercase() ?: ""
+                expectedIdSuffixes.any { suffix -> resId.endsWith("/$suffix") || resId.endsWith(":id/$suffix") } &&
+                    isValidOnScreenBounds(node) != null
+            }
+            if (byAnyId != null) {
+                val rect = isValidOnScreenBounds(byAnyId)
+                if (rect != null) return byAnyId to rect
+            }
+        }
+
+        // Pass 3: Fallback text/contentDescription match ONLY inside SystemUI and in the lower 70%
+        // of the screen (to never accidentally match the lock-screen clock or status bar!)
+        val minBouncerY = (screenHeight * 0.30f).toInt()
+        for (root in roots) {
             val byText = findNodeBFS(root) { node ->
+                val pkg = node.packageName?.toString() ?: ""
+                if (pkg != SYSTEM_UI_PACKAGE) return@findNodeBFS false
+                val rect = isValidOnScreenBounds(node) ?: return@findNodeBFS false
+                if (rect.top < minBouncerY) return@findNodeBFS false
+
                 val text = node.text?.toString()?.trim() ?: ""
                 val desc = node.contentDescription?.toString()?.trim() ?: ""
-                text == digitStr ||
+                val matchesDigit = text == digitStr ||
                     (text.startsWith(digitStr) && text.length <= 6 && text.drop(1).all { !it.isDigit() }) ||
                     desc == digitStr ||
-                    desc.startsWith("$digitStr ")
+                    desc.startsWith("$digitStr ") ||
+                    desc.startsWith("$digitStr,")
+
+                matchesDigit && (node.isClickable || node.parent?.isClickable == true)
             }
-            if (byText != null) return byText
+            if (byText != null) {
+                val target = if (byText.isClickable) byText else (byText.parent ?: byText)
+                val rect = isValidOnScreenBounds(target) ?: isValidOnScreenBounds(byText)
+                if (rect != null) return target to rect
+            }
+        }
+
+        return null
+    }
+
+    private fun findEnterKeyWithBounds(
+        roots: List<AccessibilityNodeInfo>
+    ): Pair<AccessibilityNodeInfo, Rect>? {
+        val enterIdSuffixes = listOf("key_enter", "key_ok", "enter", "ok", "confirm", "done")
+        val enterLabels = listOf("enter", "ok", "done", "unlock", "confirm")
+
+        val metrics = resources.displayMetrics
+        val screenWidth = metrics.widthPixels
+        val screenHeight = metrics.heightPixels
+
+        fun isValidOnScreenBounds(node: AccessibilityNodeInfo): Rect? {
+            if (!node.isVisibleToUser) return null
+            val rect = Rect()
+            node.getBoundsInScreen(rect)
+            if (rect.isEmpty || rect.width() <= 0 || rect.height() <= 0) return null
+            if (rect.exactCenterX() <= 0f || rect.exactCenterY() <= 0f) return null
+            if (rect.exactCenterX() >= screenWidth || rect.exactCenterY() >= screenHeight) return null
+            return rect
+        }
+
+        // Pass 1: Strict viewIdResourceName inside SystemUI
+        for (root in roots) {
+            val byId = findNodeBFS(root) { candidate ->
+                val pkg = candidate.packageName?.toString() ?: ""
+                val resId = candidate.viewIdResourceName?.lowercase() ?: ""
+                pkg == SYSTEM_UI_PACKAGE &&
+                    enterIdSuffixes.any { suffix -> resId.endsWith("/$suffix") || resId.endsWith(":id/$suffix") } &&
+                    isValidOnScreenBounds(candidate) != null
+            }
+            if (byId != null) {
+                val rect = isValidOnScreenBounds(byId)
+                if (rect != null) return byId to rect
+            }
+        }
+
+        // Pass 2: Fallback by contentDescription / text inside SystemUI lower 70%
+        val minBouncerY = (screenHeight * 0.30f).toInt()
+        for (root in roots) {
+            val byLabel = findNodeBFS(root) { candidate ->
+                val pkg = candidate.packageName?.toString() ?: ""
+                if (pkg != SYSTEM_UI_PACKAGE) return@findNodeBFS false
+                val rect = isValidOnScreenBounds(candidate) ?: return@findNodeBFS false
+                if (rect.top < minBouncerY) return@findNodeBFS false
+
+                val text = candidate.text?.toString()?.trim()?.lowercase() ?: ""
+                val desc = candidate.contentDescription?.toString()?.trim()?.lowercase() ?: ""
+                text in enterLabels || desc in enterLabels
+            }
+            if (byLabel != null) {
+                val rect = isValidOnScreenBounds(byLabel)
+                if (rect != null) return byLabel to rect
+            }
         }
         return null
     }
 
-    private fun clickEnterOrConfirmKey(roots: List<AccessibilityNodeInfo>): Boolean {
-        val enterIdSuffixes = listOf("key_enter", "enter", "ok", "confirm", "done")
-        val enterLabels = listOf("enter", "ok", "done", "unlock")
-
+    private fun describePinEntryState(roots: List<AccessibilityNodeInfo>): String {
+        val entryIdSuffixes = listOf("pinentry", "passwordentry", "simpinentry")
         for (root in roots) {
-            val node = findNodeBFS(root) { candidate ->
+            val entryNode = findNodeBFS(root) { candidate ->
+                val pkg = candidate.packageName?.toString() ?: ""
                 val resId = candidate.viewIdResourceName?.lowercase() ?: ""
-                val text = candidate.text?.toString()?.trim()?.lowercase() ?: ""
-                val desc = candidate.contentDescription?.toString()?.trim()?.lowercase() ?: ""
-
-                enterIdSuffixes.any { suffix -> resId.endsWith("/$suffix") || resId.endsWith(":id/$suffix") } ||
-                    text in enterLabels ||
-                    desc in enterLabels
+                pkg == SYSTEM_UI_PACKAGE && (
+                    entryIdSuffixes.any { suffix -> resId.endsWith("/$suffix") || resId.endsWith(":id/$suffix") } ||
+                        candidate.isPassword
+                    )
             }
-            if (node != null && clickNodeOrTapBounds(node)) {
-                return true
+            if (entryNode != null) {
+                val textLen = entryNode.text?.length ?: 0
+                val descLen = entryNode.contentDescription?.length ?: 0
+                val childCount = entryNode.childCount
+                return "resId=${entryNode.viewIdResourceName}, cls=${entryNode.className}, " +
+                    "textLen=$textLen, descLen=$descLen, children=$childCount, isPassword=${entryNode.isPassword}"
             }
         }
-        return false
+        return "notFound"
+    }
+
+    private fun logActiveWindowsSummary(tag: String) {
+        try {
+            val windowList = windows ?: emptyList()
+            val summary = windowList.joinToString("; ") { w ->
+                val r = w.root
+                val rect = Rect()
+                w.getBoundsInScreen(rect)
+                "type=${w.type},pkg=${r?.packageName},title=${w.title},focused=${w.isFocused},bounds=${rect.toShortString()}"
+            }
+            AppLogger.log("CarUnlockAccessibilityService [$tag]: Active windows (${windowList.size}) -> [$summary]")
+        } catch (e: Throwable) {
+            AppLogger.log("CarUnlockAccessibilityService [$tag]: Could not inspect windows (${e.message})")
+        }
+    }
+
+    private fun maskDigit(value: String?, digit: Char): String {
+        if (value == null) return "null"
+        return value.replace(digit, 'X')
     }
 
     private fun trySetPinInEditText(roots: List<AccessibilityNodeInfo>, pin: String): Boolean {
@@ -256,7 +510,7 @@ class CarUnlockAccessibilityService : AccessibilityService() {
         return false
     }
 
-    private fun clickNodeOrTapBounds(node: AccessibilityNodeInfo): Boolean {
+    private fun performAccessibilityClickFallback(node: AccessibilityNodeInfo): Boolean {
         var clickable: AccessibilityNodeInfo? = node
         var depth = 0
         while (clickable != null && depth < 3) {
@@ -266,30 +520,21 @@ class CarUnlockAccessibilityService : AccessibilityService() {
             clickable = clickable.parent
             depth++
         }
-        if (node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-            return true
-        }
-
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        if (!rect.isEmpty && rect.centerX() > 0 && rect.centerY() > 0) {
-            return performTapAt(rect.centerX().toFloat(), rect.centerY().toFloat())
-        }
-        return false
+        return node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
     }
 
-    private fun performTapAt(x: Float, y: Float): Boolean {
+    private suspend fun performTapAt(x: Float, y: Float): Boolean {
         val path = Path().apply { moveTo(x, y) }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 60L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, TAP_STROKE_DURATION_MS))
             .build()
-        return dispatchGesture(gesture, null, null)
+        return dispatchGestureAndAwait(gesture)
     }
 
-    private fun performSwipeUpToBouncer() {
+    private suspend fun performSwipeUpToBouncer(): Boolean {
         val metrics = resources.displayMetrics
         val centerX = metrics.widthPixels / 2f
-        val startY = metrics.heightPixels * 0.80f
+        val startY = metrics.heightPixels * 0.82f
         val endY = metrics.heightPixels * 0.25f
 
         val path = Path().apply {
@@ -297,9 +542,33 @@ class CarUnlockAccessibilityService : AccessibilityService() {
             lineTo(centerX, endY)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 250L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, 300L))
             .build()
-        dispatchGesture(gesture, null, null)
+        return dispatchGestureAndAwait(gesture)
+    }
+
+    private suspend fun dispatchGestureAndAwait(gesture: GestureDescription): Boolean {
+        val result = withTimeoutOrNull(GESTURE_CALLBACK_TIMEOUT_MS) {
+            suspendCancellableCoroutine<Boolean> { cont ->
+                val dispatched = dispatchGesture(
+                    gesture,
+                    object : GestureResultCallback() {
+                        override fun onCompleted(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(true)
+                        }
+
+                        override fun onCancelled(gestureDescription: GestureDescription?) {
+                            if (cont.isActive) cont.resume(false)
+                        }
+                    },
+                    mainHandler
+                )
+                if (!dispatched && cont.isActive) {
+                    cont.resume(false)
+                }
+            }
+        }
+        return result ?: false
     }
 
     private fun findNodeBFS(
