@@ -1,0 +1,102 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/widget_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@drawable/bg_widget_container"
+    android:gravity="center"
+    android:orientation="horizontal"
+    android:padding="8dp"
+    android:weightSum="2">
+
+    <!-- Tile 1: Music & Maps Auto-Open -->
+    <LinearLayout
+        android:id="@+id/widget_tile_auto_apps"
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_marginEnd="4dp"
+        android:layout_weight="1"
+        android:background="@drawable/bg_widget_tile_active"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:padding="8dp">
+
+        <ImageView
+            android:id="@+id/widget_icon_auto_apps"
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:contentDescription="Music and Maps"
+            android:src="@drawable/ic_tile_auto_apps"
+            android:tint="#FFFFFF" />
+
+        <TextView
+            android:id="@+id/widget_title_auto_apps"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:ellipsize="end"
+            android:gravity="center"
+            android:maxLines="1"
+            android:text="Music &amp; Maps"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/widget_status_auto_apps"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:gravity="center"
+            android:maxLines="1"
+            android:text="ON"
+            android:textColor="#DDFFFFFF"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <!-- Tile 2: OBD-II Auto Connect & Scan -->
+    <LinearLayout
+        android:id="@+id/widget_tile_obd"
+        android:layout_width="0dp"
+        android:layout_height="match_parent"
+        android:layout_marginStart="4dp"
+        android:layout_weight="1"
+        android:background="@drawable/bg_widget_tile_active"
+        android:gravity="center"
+        android:orientation="vertical"
+        android:padding="8dp">
+
+        <ImageView
+            android:id="@+id/widget_icon_obd"
+            android:layout_width="24dp"
+            android:layout_height="24dp"
+            android:contentDescription="OBD-II Monitor"
+            android:src="@drawable/ic_tile_obd"
+            android:tint="#FFFFFF" />
+
+        <TextView
+            android:id="@+id/widget_title_obd"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:ellipsize="end"
+            android:gravity="center"
+            android:maxLines="1"
+            android:text="OBD-II Scan"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/widget_status_obd"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:ellipsize="end"
+            android:gravity="center"
+            android:maxLines="1"
+            android:text="ON • 5 min"
+            android:textColor="#DDFFFFFF"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+</LinearLayout>
