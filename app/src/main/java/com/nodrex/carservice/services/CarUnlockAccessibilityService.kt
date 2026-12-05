@@ -141,26 +141,37 @@ class CarUnlockAccessibilityService : AccessibilityService() {
         // Step 1: Give requestDismissKeyguard()'s bouncer animation a brief window to appear
         var bouncerReady = waitForPinPadReady(timeoutMs = INITIAL_BOUNCER_WAIT_MS)
 
-        // Step 2: If PIN pad isn't ready yet, swipe up on the lock screen and poll up to 3000ms
+        // Step 2: Multi-zone fast upward flings (avoiding Pixel's center under-display fingerprint sensor)
+        // Attempt 1: Right side (x=78%, y=84% -> 20%, brisk 180ms fling)
         if (!bouncerReady) {
-            AppLogger.log("CarUnlockAccessibilityService: PIN bouncer not visible yet -> dispatching swipe-up gesture...")
-            val swipeCompleted = performSwipeUpToBouncer()
-            AppLogger.log("CarUnlockAccessibilityService: Swipe-up gesture completed=$swipeCompleted -> polling up to ${BOUNCER_POLL_TIMEOUT_MS}ms for PIN keys...")
-            bouncerReady = waitForPinPadReady(timeoutMs = BOUNCER_POLL_TIMEOUT_MS)
+            AppLogger.log("CarUnlockAccessibilityService: PIN bouncer not visible yet -> Attempt 1: right-side fast fling (avoiding center fingerprint sensor)...")
+            val swipe1 = performSwipeUpToBouncer(xFraction = 0.78f, startYFraction = 0.84f, endYFraction = 0.20f, durationMs = 180L, label = "RightFastFling")
+            AppLogger.log("CarUnlockAccessibilityService: Attempt 1 swipe completed=$swipe1 -> polling up to 2200ms...")
+            bouncerReady = waitForPinPadReady(timeoutMs = 2_200L)
         }
 
-        // Step 2b: One retry swipe if still not ready (e.g., screen just woke from AOD)
+        // Attempt 2: Left side (x=22%, y=76% -> 18%, brisk 160ms fling)
         if (!bouncerReady) {
-            logActiveWindowsSummary("BouncerNotReadyAfterFirstSwipe")
-            AppLogger.log("CarUnlockAccessibilityService: PIN bouncer still not ready -> retrying swipe-up gesture...")
-            val secondSwipe = performSwipeUpToBouncer()
-            AppLogger.log("CarUnlockAccessibilityService: Retry swipe-up gesture completed=$secondSwipe")
+            logActiveWindowsSummary("BouncerNotReadyAfterSwipe1")
+            AppLogger.log("CarUnlockAccessibilityService: PIN bouncer still not ready -> Attempt 2: left-side fast fling...")
+            val swipe2 = performSwipeUpToBouncer(xFraction = 0.22f, startYFraction = 0.76f, endYFraction = 0.18f, durationMs = 160L, label = "LeftFastFling")
+            AppLogger.log("CarUnlockAccessibilityService: Attempt 2 swipe completed=$swipe2 -> polling up to 2000ms...")
+            bouncerReady = waitForPinPadReady(timeoutMs = 2_000L)
+        }
+
+        // Attempt 3: Very bottom edge below fingerprint sensor (x=50%, y=95% -> 22%, 180ms fling)
+        if (!bouncerReady) {
+            logActiveWindowsSummary("BouncerNotReadyAfterSwipe2")
+            AppLogger.log("CarUnlockAccessibilityService: PIN bouncer still not ready -> Attempt 3: bottom-edge upward fling...")
+            val swipe3 = performSwipeUpToBouncer(xFraction = 0.50f, startYFraction = 0.95f, endYFraction = 0.22f, durationMs = 180L, label = "BottomEdgeFling")
+            AppLogger.log("CarUnlockAccessibilityService: Attempt 3 swipe completed=$swipe3 -> polling up to 2000ms...")
             bouncerReady = waitForPinPadReady(timeoutMs = 2_000L)
         }
 
         if (!bouncerReady) {
             logActiveWindowsSummary("BouncerFailedToAppear")
-            AppLogger.log("CarUnlockAccessibilityService: ERROR - PIN pad did not appear within timeout; aborting digit taps")
+            logSystemUiClickableNodes("BouncerFailedToAppear")
+            AppLogger.log("CarUnlockAccessibilityService: ERROR - PIN pad did not appear after 3 swipe attempts; aborting digit taps")
             return false
         }
 
@@ -592,21 +603,27 @@ class CarUnlockAccessibilityService : AccessibilityService() {
         return dispatchGestureAndAwait(gesture)
     }
 
-    private suspend fun performSwipeUpToBouncer(): Boolean {
+    private suspend fun performSwipeUpToBouncer(
+        xFraction: Float = 0.78f,
+        startYFraction: Float = 0.84f,
+        endYFraction: Float = 0.20f,
+        durationMs: Long = 180L,
+        label: String = "SwipeUp"
+    ): Boolean {
         val metrics = resources.displayMetrics
-        val centerX = metrics.widthPixels / 2f
-        val startY = metrics.heightPixels * 0.82f
-        val endY = metrics.heightPixels * 0.25f
+        val x = metrics.widthPixels * xFraction
+        val startY = metrics.heightPixels * startYFraction
+        val endY = metrics.heightPixels * endYFraction
 
         AppLogger.log(
-            "CarUnlockAccessibilityService: Swipe-up coordinates=(${centerX.toInt()}, ${startY.toInt()} -> ${endY.toInt()}, 300ms)"
+            "CarUnlockAccessibilityService [$label]: Swipe-up coordinates=(${x.toInt()}, ${startY.toInt()} -> ${endY.toInt()}, ${durationMs}ms)"
         )
         val path = Path().apply {
-            moveTo(centerX, startY)
-            lineTo(centerX, endY)
+            moveTo(x, startY)
+            lineTo(x, endY)
         }
         val gesture = GestureDescription.Builder()
-            .addStroke(GestureDescription.StrokeDescription(path, 0L, 300L))
+            .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
             .build()
         return dispatchGestureAndAwait(gesture)
     }

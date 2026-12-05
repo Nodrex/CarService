@@ -1,18 +1,24 @@
 package com.nodrex.carservice.services
 
 import android.annotation.SuppressLint
+import android.app.AppOpsManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.app.usage.UsageEvents
+import android.app.usage.UsageStatsManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Color
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.net.Uri
 import android.os.IBinder
 import android.os.PowerManager
+import android.os.Process
+import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.nodrex.carservice.R
@@ -56,6 +62,7 @@ class CarAutomationService : Service() {
     private var pollingJob: Job? = null
     private var flashingJob: Job? = null
     private var volumeJob: Job? = null
+    private var appLaunchJob: Job? = null
     private var isServiceForegroundStarted = false
 
     // Latest notification display state (preserved when OBD checks fail)
@@ -69,6 +76,8 @@ class CarAutomationService : Service() {
         private const val NOTIFICATION_ID = 1001
 
         const val ACTION_RUN_OBD_CHECK_NOW = "com.nodrex.carservice.action.RUN_OBD_CHECK_NOW"
+        const val ACTION_LAUNCH_DRIVING_APPS = "com.nodrex.carservice.action.LAUNCH_DRIVING_APPS"
+        const val EXTRA_IS_DEVICE_UNLOCKED = "extra_is_device_unlocked"
 
         private const val DEFAULT_CONTENT_TITLE = "Car Mode Active"
         private const val DEFAULT_CONTENT_TEXT = "Car Service Active"
@@ -102,6 +111,18 @@ class CarAutomationService : Service() {
             }
             ContextCompat.startForegroundService(context, intent)
         }
+
+        /**
+         * Invoked by [RouterActivity] once wake/unlock finishes so Spotify & Waze are launched
+         * from the Foreground Service's coroutine scope (which cannot be killed when Spotify takes focus).
+         */
+        fun requestLaunchDrivingApps(context: Context, isDeviceUnlocked: Boolean) {
+            val intent = Intent(context, CarAutomationService::class.java).apply {
+                action = ACTION_LAUNCH_DRIVING_APPS
+                putExtra(EXTRA_IS_DEVICE_UNLOCKED, isDeviceUnlocked)
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
     }
 
     override fun onCreate() {
@@ -115,17 +136,21 @@ class CarAutomationService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val isManualObdCheck = intent?.action == ACTION_RUN_OBD_CHECK_NOW
-        AppLogger.log("CarAutomationService: onStartCommand(action=${intent?.action}, isForeground=$isServiceForegroundStarted)")
+        val action = intent?.action
+        val isManualObdCheck = action == ACTION_RUN_OBD_CHECK_NOW
+        val isLaunchDrivingApps = action == ACTION_LAUNCH_DRIVING_APPS
+        val isCarConnectTrigger = !isManualObdCheck && !isLaunchDrivingApps
+
+        AppLogger.log("CarAutomationService: onStartCommand(action=$action, isForeground=$isServiceForegroundStarted)")
 
         if (!isServiceForegroundStarted) {
             isServiceForegroundStarted = true
-            startForegroundServiceWithNotification(shouldCheckAutoLaunch = !isManualObdCheck)
+            startForegroundServiceWithNotification(shouldCheckAutoLaunch = isCarConnectTrigger)
             acquireWakeLock()
-            if (!isManualObdCheck) {
+            if (isCarConnectTrigger) {
                 applyAutoBluetoothMediaVolume()
             }
-        } else if (!isManualObdCheck) {
+        } else if (isCarConnectTrigger) {
             // Re-triggered by car connection while already running
             hasCompletedInitialObdCheckForSession = false
             isInitialConnectDelayPending = true
@@ -147,6 +172,10 @@ class CarAutomationService : Service() {
         if (isManualObdCheck) {
             AppLogger.log("CarAutomationService: Manual OBD check requested via ACTION_RUN_OBD_CHECK_NOW")
             runObdCheckNow()
+        } else if (isLaunchDrivingApps) {
+            val isUnlocked = intent?.getBooleanExtra(EXTRA_IS_DEVICE_UNLOCKED, false) ?: false
+            AppLogger.log("CarAutomationService: Received ACTION_LAUNCH_DRIVING_APPS (isUnlocked=$isUnlocked)")
+            launchDrivingAppsSequence(isUnlocked)
         }
 
         return START_STICKY
@@ -461,6 +490,179 @@ class CarAutomationService : Service() {
         }
     }
 
+    private fun launchDrivingAppsSequence(isUnlocked: Boolean) {
+        appLaunchJob?.cancel()
+        appLaunchJob = scope.launch {
+            val settings = obdSettingsRepository.settingsFlow.first()
+            if (!settings.isAutoOpenAppsEnabled) {
+                AppLogger.log("CarAutomationService: Auto-open Spotify & Waze is OFF -> skipping app launch")
+                return@launch
+            }
+
+            AppLogger.log("CarAutomationService: === Starting Spotify -> Waze launch sequence (isUnlocked=$isUnlocked) ===")
+            val audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+            // Step 1: Always start Spotify playback via Media Keys first (doesn't steal screen focus!)
+            sendSpotifyPlayIntents(audioManager)
+            delay(900L)
+
+            val musicPlayingAfterMediaKey = audioManager.isMusicActive
+            AppLogger.log("CarAutomationService: Spotify media key check -> isMusicActive=$musicPlayingAfterMediaKey")
+
+            // Step 2: Only open Spotify UI briefly if unlocked AND Spotify didn't already start playing
+            if (isUnlocked && !musicPlayingAfterMediaKey) {
+                AppLogger.log("CarAutomationService: Music not yet active -> opening Spotify UI briefly to wake playback...")
+                launchSpotifyUi()
+                delay(1_800L)
+                sendSpotifyPlayIntents(audioManager)
+                delay(700L)
+                AppLogger.log("CarAutomationService: Post-Spotify-UI check -> isMusicActive=${audioManager.isMusicActive}")
+            }
+
+            // Step 3: ALWAYS launch Waze last so Waze ends up in the foreground (unlocked OR locked!)
+            if (isUnlocked) {
+                val maxWazeRetries = 3
+                var wazeInForeground = false
+                for (attempt in 1..maxWazeRetries) {
+                    launchWazeApp()
+                    delay(2_000L)
+                    if (isAppInForeground("com.waze")) {
+                        wazeInForeground = true
+                        AppLogger.log("CarAutomationService: Waze confirmed in foreground on attempt $attempt/$maxWazeRetries")
+                        break
+                    }
+                    AppLogger.log("CarAutomationService: Waze not yet in foreground, retrying ($attempt/$maxWazeRetries)...")
+                }
+                if (!wazeInForeground) {
+                    AppLogger.log("CarAutomationService: Finished Waze launch retries (never opening MainActivity)")
+                }
+            } else {
+                AppLogger.log("CarAutomationService: Device locked -> launching Waze once so it opens over/after lock screen")
+                launchWazeApp()
+            }
+
+            AppLogger.log("CarAutomationService: === Spotify -> Waze launch sequence complete ===")
+        }
+    }
+
+    private fun sendSpotifyPlayIntents(audioManager: AudioManager) {
+        try {
+            audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
+            audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
+            AppLogger.log("CarAutomationService: Dispatched KEYCODE_MEDIA_PLAY via AudioManager")
+        } catch (e: Exception) {
+            AppLogger.log("CarAutomationService: AudioManager media play error -> ${e.message}")
+        }
+
+        try {
+            val downIntent = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
+                putExtra(Intent.EXTRA_KEY_EVENT, KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
+                `package` = "com.spotify.music"
+            }
+            sendOrderedBroadcast(downIntent, null)
+
+            val upIntent = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
+                putExtra(Intent.EXTRA_KEY_EVENT, KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
+                `package` = "com.spotify.music"
+            }
+            sendOrderedBroadcast(upIntent, null)
+            AppLogger.log("CarAutomationService: Sent ACTION_MEDIA_BUTTON PLAY broadcasts to com.spotify.music")
+        } catch (e: Exception) {
+            AppLogger.log("CarAutomationService: Spotify media broadcast error -> ${e.message}")
+        }
+    }
+
+    private fun launchSpotifyUi() {
+        try {
+            val intent = packageManager.getLaunchIntentForPackage("com.spotify.music")?.apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            }
+            if (intent != null) {
+                AppLogger.log("CarAutomationService: Launching Spotify UI (component=${intent.component})")
+                startActivity(intent)
+            } else {
+                AppLogger.log("CarAutomationService: ERROR - Spotify launch intent is null")
+            }
+        } catch (e: Exception) {
+            AppLogger.log("CarAutomationService: ERROR launching Spotify UI -> ${e::class.simpleName}: ${e.message}")
+        }
+    }
+
+    private fun launchWazeApp() {
+        AppLogger.log("CarAutomationService: Launching Waze...")
+        try {
+            val deepLinkIntent = Intent(Intent.ACTION_VIEW, Uri.parse("waze://")).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+                `package` = "com.waze"
+            }
+            val resolved = deepLinkIntent.resolveActivity(packageManager)
+            AppLogger.log("CarAutomationService: Waze deep link resolved=$resolved")
+            startActivity(deepLinkIntent)
+            AppLogger.log("CarAutomationService: Launched Waze via deep link")
+        } catch (e: Exception) {
+            AppLogger.log("CarAutomationService: Waze deep link failed (${e::class.simpleName}: ${e.message}), trying launch intent...")
+            try {
+                val wazeIntent = packageManager.getLaunchIntentForPackage("com.waze")?.apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                }
+                if (wazeIntent != null) {
+                    AppLogger.log("CarAutomationService: Launching Waze UI (component=${wazeIntent.component})")
+                    startActivity(wazeIntent)
+                } else {
+                    AppLogger.log("CarAutomationService: ERROR - Waze launch intent is null")
+                }
+            } catch (ex: Exception) {
+                AppLogger.log("CarAutomationService: ERROR launching Waze UI -> ${ex::class.simpleName}: ${ex.message}")
+            }
+        }
+    }
+
+    private fun isAppInForeground(packageName: String): Boolean {
+        try {
+            val appOps = getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
+            @Suppress("DEPRECATION")
+            val usageAllowed = appOps.unsafeCheckOpNoThrow(
+                AppOpsManager.OPSTR_GET_USAGE_STATS,
+                Process.myUid(),
+                this.packageName
+            ) == AppOpsManager.MODE_ALLOWED
+
+            if (!usageAllowed) {
+                AppLogger.log("CarAutomationService: WARNING - PACKAGE_USAGE_STATS not granted; cannot detect foreground '$packageName'")
+                return false
+            }
+
+            val usageStatsManager = getSystemService(Context.USAGE_STATS_SERVICE) as UsageStatsManager
+            val endTime = System.currentTimeMillis()
+            val startTime = endTime - 10_000
+            val events = usageStatsManager.queryEvents(startTime, endTime)
+            var currentForegroundApp: String? = null
+            val recentResumed = mutableListOf<String>()
+            val event = UsageEvents.Event()
+            while (events.hasNextEvent()) {
+                events.getNextEvent(event)
+                if (event.eventType == UsageEvents.Event.ACTIVITY_RESUMED) {
+                    currentForegroundApp = event.packageName
+                    recentResumed.add(event.packageName)
+                } else if (event.eventType == UsageEvents.Event.ACTIVITY_PAUSED) {
+                    if (currentForegroundApp == event.packageName) {
+                        currentForegroundApp = null
+                    }
+                }
+            }
+            val matched = currentForegroundApp == packageName
+            val audioActive = (getSystemService(Context.AUDIO_SERVICE) as AudioManager).isMusicActive
+            AppLogger.log(
+                "CarAutomationService: isAppInForeground($packageName) -> $matched " +
+                    "(detected='${currentForegroundApp ?: "none"}', recentResumed=${recentResumed.takeLast(5)}, musicActive=$audioActive)"
+            )
+            return matched
+        } catch (e: Exception) {
+            AppLogger.log("CarAutomationService: isAppInForeground($packageName) error -> ${e::class.simpleName}: ${e.message}")
+            return false
+        }
+    }
+
     private fun maybeLaunchRouterActivity() {
         scope.launch {
             val settings = obdSettingsRepository.settingsFlow.first()
@@ -538,6 +740,7 @@ class CarAutomationService : Service() {
         super.onDestroy()
         cancelFlashingJob()
         volumeJob?.cancel()
+        appLaunchJob?.cancel()
         pollingJob?.cancel()
         settingsObserverJob?.cancel()
         scope.cancel()

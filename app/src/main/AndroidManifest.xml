@@ -122,7 +122,6 @@
             android:exported="false"
             android:theme="@style/Theme.CarService.Transparent"
             android:excludeFromRecents="true"
-            android:noHistory="true"
             android:taskAffinity=""
             android:launchMode="singleInstance" />
     </application>
