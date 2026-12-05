@@ -11,8 +11,8 @@ android {
         applicationId = "com.nodrex.carservice"
         minSdk = 35
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 4
+        versionName = "2.0.0"
     }
 
     buildTypes {

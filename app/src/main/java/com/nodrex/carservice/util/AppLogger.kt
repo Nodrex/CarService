@@ -1,6 +1,8 @@
 package com.nodrex.carservice.util
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import android.util.Log
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -21,11 +23,18 @@ object AppLogger {
     val logs: StateFlow<List<String>> = _logs.asStateFlow()
 
     @Volatile
+    var appVersionName: String = "?"
+        private set
+
+    @Volatile
     private var logFile: File? = null
     private val fileLock = Any()
 
     fun init(context: Context) {
         synchronized(fileLock) {
+            if (appVersionName == "?") {
+                appVersionName = resolveVersionName(context)
+            }
             if (logFile != null) return
             val file = File(context.applicationContext.filesDir, LOG_FILE_NAME)
             logFile = file
@@ -40,9 +49,27 @@ object AppLogger {
         }
     }
 
+    fun resolveVersionName(context: Context): String {
+        return try {
+            val appContext = context.applicationContext
+            val packageInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                appContext.packageManager.getPackageInfo(
+                    appContext.packageName,
+                    PackageManager.PackageInfoFlags.of(0)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                appContext.packageManager.getPackageInfo(appContext.packageName, 0)
+            }
+            packageInfo.versionName ?: "unknown"
+        } catch (_: Throwable) {
+            "unknown"
+        }
+    }
+
     fun log(message: String) {
         val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
-        val formattedMessage = "[$timestamp] $message"
+        val formattedMessage = "[$timestamp] [v$appVersionName] $message"
 
         // Log to Logcat
         Log.d(TAG, formattedMessage)
