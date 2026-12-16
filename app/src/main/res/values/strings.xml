@@ -1,3 +1,4 @@
 <resources>
     <string name="app_name">CarService</string>
+    <string name="accessibility_unlock_description">Automatically enters your configured PIN from CarService Settings to unlock the screen when connecting to your car\'s Bluetooth.</string>
 </resources>

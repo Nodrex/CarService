@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Left Side: Check Engine Block Icon -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M5,6h4v1.5H7.5V9H10l1.5,1.5V12h1.2v-1.5H14v5h-1.3V14h-1.2v2.5H6L4.5,15v-1.5H3v1.5H1.5v-4.5H3V12h1.5V9H7V7.5H5V6z" />
+
+    <!-- Right Side: 12V Battery with Lightning Bolt Cutout -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M21,5.5h-1.2V4h-2.6v1.5H16c-0.55,0 -1,0.45 -1,1v12.5c0,0.55 0.45,1 1,1h5c0.55,0 1,-0.45 1,-1V6.5C22,5.95 21.55,5.5 21,5.5zM18,17v-3.5h-1.3L19,8.5V12h1.3L18,17z" />
+</vector>
