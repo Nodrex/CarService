@@ -27,7 +27,7 @@ import java.util.Locale
 import java.util.UUID
 
 class ObdManager(
-    private val context: Context,
+    private val context: Context?,
     private val targetMacAddress: String? = null,
     private val namePrefixes: List<String> = DEFAULT_NAME_PREFIXES
 ) {
@@ -37,19 +37,29 @@ class ObdManager(
         val DEFAULT_NAME_PREFIXES: List<String> = listOf("OBD", "ELM327", "OBDLink")
 
         private const val CONNECTION_TIMEOUT_MS = 8_000L
+        private const val FALLBACK_DELAY_MS = 700L
+        private const val RETRY_ROUND_DELAY_MS = 1_000L
+        private const val MAX_CONNECT_ROUNDS = 2
         private const val COMMAND_TIMEOUT_MS = 3_000L
         private const val RESET_DELAY_MS = 500L
         private const val POLL_INTERVAL_MS = 25L
 
         private val ATRV_REGEX = Regex("""(\d+\.\d+)\s*V?""", RegexOption.IGNORE_CASE)
         private val PID_0142_REGEX = Regex("""410?42([0-9A-F]{4})""", RegexOption.IGNORE_CASE)
-        private val EVAP_DTC_RANGE = 440..457
+        private val ISOTP_FRAME_REGEX = Regex("""^([0-9A-F]):(.*)$""")
     }
+
+    internal data class DtcEvaluationOutcome(
+        val allowedDtcs: List<String>,
+        val blockingDtcs: List<String>,
+        val evapCodesCleared: Boolean
+    )
 
     /**
      * Connects to the paired ELM327 / OBDLink adapter, reads battery voltage,
-     * scans for stored DTCs, clears EVAP DTCs (`P0440`..`P0457`) if detected,
-     * and guarantees socket disconnection before returning.
+     * scans stored (Mode 03) and pending (Mode 07) DTCs, clears ONLY if strictly
+     * within [ALLOWED_AUTO_CLEAR_DTCS] (`P2404`, `P0440`, `P0457`) with zero other
+     * blocking DTCs, and guarantees socket disconnection before returning.
      */
     suspend fun runDiagnosticCheck(
         overrideMacAddress: String? = targetMacAddress
@@ -62,11 +72,14 @@ class ObdManager(
         val sessionStartTime = System.currentTimeMillis()
         var socket: BluetoothSocket? = null
         try {
+            val appContext = context
+                ?: return@withContext Result.failure(IllegalStateException("Context is required for Bluetooth OBD session"))
+
             val hasBtConnect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                ContextCompat.checkSelfPermission(appContext, Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
             } else true
             val hasBtScan = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                ContextCompat.checkSelfPermission(context, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
+                ContextCompat.checkSelfPermission(appContext, Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED
             } else true
 
             AppLogger.log(
@@ -74,7 +87,7 @@ class ObdManager(
                     "prefixes=$namePrefixes, permConnect=$hasBtConnect, permScan=$hasBtScan) ==="
             )
 
-            val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            val bluetoothManager = appContext.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
                 ?: return@withContext Result.failure(
                     IllegalStateException("BluetoothManager system service unavailable").also {
                         AppLogger.log("ObdManager: ERROR - ${it.message}")
@@ -129,81 +142,26 @@ class ObdManager(
                     "(type=$deviceTypeLabel, bond=$bondLabel, cachedUuids=[$uuidsSummary])"
             )
 
-            try {
-                if (adapter.isDiscovering) {
-                    adapter.cancelDiscovery()
-                    AppLogger.log("ObdManager: Cancelled active Bluetooth discovery")
+            // Always cancel discovery before socket connection if BLUETOOTH_SCAN is granted
+            if (hasBtScan) {
+                try {
+                    val cancelled = adapter.cancelDiscovery()
+                    AppLogger.log("ObdManager: cancelDiscovery() called before connect (result=$cancelled)")
+                } catch (e: SecurityException) {
+                    AppLogger.log("ObdManager: cancelDiscovery skipped (${e.message})")
                 }
-            } catch (e: SecurityException) {
-                AppLogger.log("ObdManager: cancelDiscovery skipped (${e.message})")
+            } else {
+                AppLogger.log("ObdManager: BLUETOOTH_SCAN not granted; skipping cancelDiscovery()")
             }
 
-            AppLogger.log("ObdManager: Creating RFCOMM socket (UUID=$SPP_UUID) and connecting (timeout=${CONNECTION_TIMEOUT_MS}ms)...")
-            val createdSocket = device.createRfcommSocketToServiceRecord(SPP_UUID)
+            val createdSocket = connectWith3StepFallback(device)
             socket = createdSocket
 
-            val connectStart = System.currentTimeMillis()
-            connectWithTimeout(createdSocket, CONNECTION_TIMEOUT_MS)
-            AppLogger.log("ObdManager: RFCOMM socket connected to ${device.address} in ${System.currentTimeMillis() - connectStart}ms")
-
-            val inputStream = createdSocket.inputStream
-            val outputStream = createdSocket.outputStream
-
-            // 4. Initialization Sequence
-            AppLogger.log("ObdManager: Running ELM327 initialization sequence (ATZ, ATE0, ATL0, ATS0, ATSP0)...")
-            initializeElm327(inputStream, outputStream)
-            AppLogger.log("ObdManager: ELM327 initialization complete")
-
-            // 5. Battery Voltage Check
-            AppLogger.log("ObdManager: Querying 12V battery voltage...")
-            val voltage = readBatteryVoltage(inputStream, outputStream)
-            val batteryStatus = voltage?.let { mapVoltageToBatteryStatus(it) }
-            if (batteryStatus != null) {
-                AppLogger.log(
-                    "ObdManager: Battery Health -> voltage=${String.format(Locale.US, "%.2fV", batteryStatus.voltage)}, " +
-                        "estimatedPercent=${batteryStatus.estimatedPercent}%, " +
-                        "isCharging=${batteryStatus.isCharging}, " +
-                        "healthLevel=${batteryStatus.healthLevel}"
-                )
-            } else {
-                AppLogger.log("ObdManager: WARNING - Could not parse battery voltage from ATRV or PID 0142")
-            }
-
-            // 6. Stored (Mode 03) & Pending (Mode 07) DTC Scan & Strict EVAP-Only Auto-Clear
-            AppLogger.log("ObdManager: Scanning stored DTCs (Mode 03) and pending DTCs (Mode 07)...")
-            val storedDtcs = readStoredDtcs(inputStream, outputStream)
-            val pendingDtcs = readPendingDtcs(inputStream, outputStream)
-            val detectedDtcs = (storedDtcs + pendingDtcs).distinct()
-            val (evapDtcs, nonEvapDtcs) = detectedDtcs.partition { isEvapDtc(it) }
-            AppLogger.log(
-                "ObdManager: DTC scan result -> total=${detectedDtcs.size} (stored=${storedDtcs.size}, pending=${pendingDtcs.size}), " +
-                    "all=${if (detectedDtcs.isEmpty()) "None" else detectedDtcs.joinToString()}, " +
-                    "evap=${if (evapDtcs.isEmpty()) "None" else evapDtcs.joinToString()}, " +
-                    "nonEvap=${if (nonEvapDtcs.isEmpty()) "None" else nonEvapDtcs.joinToString()}"
-            )
-
-            var evapCodesCleared = false
-            if (evapDtcs.isNotEmpty() && nonEvapDtcs.isEmpty()) {
-                AppLogger.log("ObdManager: Solely EVAP DTC(s) $evapDtcs detected (no non-EVAP faults) -> sending Mode 04 (04) to clear DTCs...")
-                evapCodesCleared = clearDtcs(inputStream, outputStream)
-                AppLogger.log("ObdManager: Mode 04 clear confirmation = $evapCodesCleared")
-            } else if (nonEvapDtcs.isNotEmpty()) {
-                AppLogger.log(
-                    "ObdManager: Non-EVAP DTC(s) $nonEvapDtcs detected -> STRICT GATE: aborting Mode 04 clear and leaving all ECU codes intact"
-                )
-            }
+            val result = runSessionOnStreams(createdSocket.inputStream, createdSocket.outputStream)
 
             val totalElapsed = System.currentTimeMillis() - sessionStartTime
             AppLogger.log("ObdManager: === OBD-II session completed successfully in ${totalElapsed}ms ===")
-
-            Result.success(
-                ObdCheckResult(
-                    batteryStatus = batteryStatus,
-                    evapDtcs = evapDtcs,
-                    nonEvapDtcs = nonEvapDtcs,
-                    evapCodesCleared = evapCodesCleared
-                )
-            )
+            Result.success(result)
         } catch (e: CancellationException) {
             AppLogger.log("ObdManager: Session coroutine cancelled (${e.message})")
             throw e
@@ -223,6 +181,183 @@ class ObdManager(
             } catch (closeError: Throwable) {
                 AppLogger.log("ObdManager: Error while closing RFCOMM socket - ${closeError::class.simpleName}: ${closeError.message}")
             }
+        }
+    }
+
+    /**
+     * Executes the full ELM327 initialization, battery check, Mode 03/07 DTC scan, and
+     * strict 3-code allowlist Mode 04 clear over the provided [inputStream] and [outputStream].
+     */
+    internal suspend fun runSessionOnStreams(
+        inputStream: InputStream,
+        outputStream: OutputStream
+    ): ObdCheckResult {
+        // Initialization Sequence
+        AppLogger.log("ObdManager: Running ELM327 initialization sequence (ATZ, ATE0, ATL0, ATS0, ATSP0)...")
+        initializeElm327(inputStream, outputStream)
+        AppLogger.log("ObdManager: ELM327 initialization complete")
+
+        // Battery Voltage Check
+        AppLogger.log("ObdManager: Querying 12V battery voltage...")
+        val voltage = readBatteryVoltage(inputStream, outputStream)
+        val batteryStatus = voltage?.let { mapVoltageToBatteryStatus(it) }
+        if (batteryStatus != null) {
+            AppLogger.log(
+                "ObdManager: Battery Health -> voltage=${String.format(Locale.US, "%.2fV", batteryStatus.voltage)}, " +
+                    "estimatedPercent=${batteryStatus.estimatedPercent}%, " +
+                    "isCharging=${batteryStatus.isCharging}, " +
+                    "healthLevel=${batteryStatus.healthLevel}"
+            )
+        } else {
+            AppLogger.log("ObdManager: WARNING - Could not parse battery voltage from ATRV or PID 0142")
+        }
+
+        // Stored (Mode 03) & Pending (Mode 07) DTC Scan & Strict 3-Code EVAP Allowlist Auto-Clear
+        AppLogger.log("ObdManager: Scanning stored DTCs (Mode 03) and pending DTCs (Mode 07)...")
+        val storedDtcs = readStoredDtcs(inputStream, outputStream)
+        val pendingDtcs = readPendingDtcs(inputStream, outputStream)
+
+        val evaluation = evaluateAndClearDtcs(
+            storedDtcs = storedDtcs,
+            pendingDtcs = pendingDtcs,
+            sendClearCommand = { clearDtcs(inputStream, outputStream) }
+        )
+
+        return ObdCheckResult(
+            batteryStatus = batteryStatus,
+            allowedDtcs = evaluation.allowedDtcs,
+            blockingDtcs = evaluation.blockingDtcs,
+            evapCodesCleared = evaluation.evapCodesCleared
+        )
+    }
+
+    /**
+     * Pure, testable strict 3-code allowlist evaluation & Mode 04 gate.
+     *
+     * - Normalizes (`trim().uppercase(Locale.US)`) and deduplicates `storedDtcs + pendingDtcs`.
+     * - Partitions into `allowedDtcs` (`in ALLOWED_AUTO_CLEAR_DTCS`) and `blockingDtcs`.
+     * - ONLY invokes [sendClearCommand] (Mode `04`) when `allowedDtcs.isNotEmpty() && blockingDtcs.isEmpty()`.
+     */
+    internal suspend fun evaluateAndClearDtcs(
+        storedDtcs: List<String>,
+        pendingDtcs: List<String>,
+        sendClearCommand: suspend () -> Boolean
+    ): DtcEvaluationOutcome {
+        val allDtcs = (storedDtcs + pendingDtcs)
+            .map { it.trim().uppercase(Locale.US) }
+            .filter { it.isNotEmpty() }
+            .distinct()
+
+        val allowedDtcs = allDtcs.filter { it in ALLOWED_AUTO_CLEAR_DTCS }
+        val blockingDtcs = allDtcs.filter { it !in ALLOWED_AUTO_CLEAR_DTCS }
+
+        AppLogger.log(
+            "ObdManager: DTC scan result -> total=${allDtcs.size} (stored=${storedDtcs.size}, pending=${pendingDtcs.size}), " +
+                "all=${if (allDtcs.isEmpty()) "None" else allDtcs.joinToString()}, " +
+                "allowed=${if (allowedDtcs.isEmpty()) "None" else allowedDtcs.joinToString()}, " +
+                "blocking=${if (blockingDtcs.isEmpty()) "None" else blockingDtcs.joinToString()}"
+        )
+
+        var evapCodesCleared = false
+        if (allowedDtcs.isNotEmpty() && blockingDtcs.isEmpty()) {
+            AppLogger.log(
+                "ObdManager: ONLY allowlisted EVAP DTC(s) $allowedDtcs detected (zero blocking codes) -> sending Mode 04 (04) to clear DTCs..."
+            )
+            evapCodesCleared = sendClearCommand()
+            AppLogger.log("ObdManager: Mode 04 clear confirmation = $evapCodesCleared")
+        } else if (blockingDtcs.isNotEmpty()) {
+            AppLogger.log(
+                "ObdManager: Blocking DTC(s) $blockingDtcs detected (allowed=$allowedDtcs) -> " +
+                    "STRICT 3-CODE GATE: aborting Mode 04 clear and leaving all ECU codes intact"
+            )
+        }
+
+        return DtcEvaluationOutcome(
+            allowedDtcs = allowedDtcs,
+            blockingDtcs = blockingDtcs,
+            evapCodesCleared = evapCodesCleared
+        )
+    }
+
+    /**
+     * 3-step RFCOMM fallback connector with a 1-second full retry round:
+     * 1. `createInsecureRfcommSocketToServiceRecord(SPP_UUID)` (primary for ELM327 v1.5 / DUAL adapters)
+     * 2. `createRfcommSocketToServiceRecord(SPP_UUID)`
+     * 3. Reflection fallback `createInsecureRfcommSocket(1)`
+     *
+     * Waits `700ms` between attempts after closing any failed socket.
+     * If all 3 fail in Round 1, waits `1000ms` and retries the exact same 3 steps once more.
+     */
+    @SuppressLint("MissingPermission")
+    private suspend fun connectWith3StepFallback(device: BluetoothDevice): BluetoothSocket {
+        val failureReasons = mutableListOf<String>()
+
+        val attempts: List<Pair<String, () -> BluetoothSocket>> = listOf(
+            "Attempt 1 (Insecure SPP)" to {
+                device.createInsecureRfcommSocketToServiceRecord(SPP_UUID)
+            },
+            "Attempt 2 (Secure SPP)" to {
+                device.createRfcommSocketToServiceRecord(SPP_UUID)
+            },
+            "Attempt 3 (Reflection channel 1)" to {
+                runCatching {
+                    device.javaClass
+                        .getMethod("createInsecureRfcommSocket", Int::class.javaPrimitiveType)
+                        .invoke(device, 1) as BluetoothSocket
+                }.getOrElse { throw IOException("Reflection createInsecureRfcommSocket(1) failed: ${it.message}", it) }
+            }
+        )
+
+        for (round in 1..MAX_CONNECT_ROUNDS) {
+            AppLogger.log("ObdManager: --- RFCOMM Connection Round $round/$MAX_CONNECT_ROUNDS for ${device.address} ---")
+
+            for ((index, attemptPair) in attempts.withIndex()) {
+                val (label, socketFactory) = attemptPair
+                var candidateSocket: BluetoothSocket? = null
+                val attemptStart = System.currentTimeMillis()
+                try {
+                    AppLogger.log("ObdManager: [Round $round] $label -> creating socket & connecting (timeout=${CONNECTION_TIMEOUT_MS}ms)...")
+                    candidateSocket = socketFactory()
+                    connectWithTimeout(candidateSocket, CONNECTION_TIMEOUT_MS)
+                    val elapsed = System.currentTimeMillis() - attemptStart
+                    AppLogger.log(
+                        "ObdManager: [Round $round] $label SUCCEEDED for ${device.address} in ${elapsed}ms"
+                    )
+                    return candidateSocket
+                } catch (e: CancellationException) {
+                    closeQuietly(candidateSocket)
+                    throw e
+                } catch (e: Throwable) {
+                    val elapsed = System.currentTimeMillis() - attemptStart
+                    closeQuietly(candidateSocket)
+                    val reason = "R$round/$label (${elapsed}ms): ${e::class.simpleName}: ${e.message}"
+                    failureReasons.add(reason)
+                    AppLogger.log("ObdManager: [Round $round] $label FAILED after ${elapsed}ms -> ${e::class.simpleName}: ${e.message}")
+
+                    if (index < attempts.lastIndex) {
+                        AppLogger.log("ObdManager: Waiting ${FALLBACK_DELAY_MS}ms before next RFCOMM fallback method...")
+                        delay(FALLBACK_DELAY_MS)
+                    }
+                }
+            }
+
+            if (round < MAX_CONNECT_ROUNDS) {
+                AppLogger.log(
+                    "ObdManager: All 3 RFCOMM methods failed in Round $round -> waiting ${RETRY_ROUND_DELAY_MS}ms before retrying all 3 steps..."
+                )
+                delay(RETRY_ROUND_DELAY_MS)
+            }
+        }
+
+        val summary = failureReasons.joinToString(" | ")
+        AppLogger.log("ObdManager: All RFCOMM connection attempts failed across $MAX_CONNECT_ROUNDS rounds -> [$summary]")
+        throw IOException("Failed to connect to OBD-II adapter ${device.address} after $MAX_CONNECT_ROUNDS rounds ($summary)")
+    }
+
+    private fun closeQuietly(socket: BluetoothSocket?) {
+        try {
+            socket?.close()
+        } catch (_: Throwable) {
         }
     }
 
@@ -274,10 +409,7 @@ class ObdManager(
         val watchdog = launch {
             delay(timeoutMs)
             AppLogger.log("ObdManager: Connection watchdog triggered after ${timeoutMs}ms; force-closing socket to unblock connect()")
-            try {
-                socket.close()
-            } catch (_: Throwable) {
-            }
+            closeQuietly(socket)
         }
         try {
             socket.connect()
@@ -476,69 +608,146 @@ class ObdManager(
         parseDtcResponse(response, responseHeader = "47")
 
     /**
-     * Parses a Mode 03 (`43`) or Mode 07 (`47`) response into 5-character DTC strings
-     * (e.g., `P0456`). Supports both single-frame (`430104560000`) and ISO 15765-4 CAN
-     * multi-frame / spaces-off responses (`43 <count> <DTC1> <DTC2>...` or `43 <DTC1> <DTC2>...`).
+     * Parses a Mode 03 (`43`) or Mode 07 (`47`) response into normalized 5-character DTC strings
+     * (e.g., `P2404`, `P0440`, `P0457`).
+     *
+     * Supports:
+     * - Multi-ECU pipe- or newline-separated responses (e.g. `43012404 | 4300`, `47012404 | 4700`).
+     * - ISO-TP / CAN multi-frame prefixes (`0:43...`, `1:...`, `2:...`) with optional byte-count header (`00A`).
+     * - Both CAN DTC count-byte framing (`43 01 24 04`) and raw 2-byte pairs (`43 24 04 00 00 00 00`).
+     * - Strips whitespace, `NO DATA`, `SEARCHING...`, `>`, and error lines per segment.
      */
     internal fun parseDtcResponse(response: String, responseHeader: String): List<String> {
-        if (response.contains("NO DATA", ignoreCase = true) ||
-            response.contains("ERROR", ignoreCase = true) ||
-            response.contains("UNABLE TO CONNECT", ignoreCase = true)
-        ) {
+        val normalizedHeader = responseHeader.uppercase(Locale.US)
+        val dtcs = linkedSetOf<String>()
+        val decodedPairs = mutableListOf<String>()
+
+        val rawSegments = response
+            .replace(">", "\n")
+            .replace("\r", "\n")
+            .replace("|", "\n")
+            .lineSequence()
+            .map { it.trim().uppercase(Locale.US) }
+            .filter { it.isNotEmpty() }
+            .filterNot { segment ->
+                segment.contains("NO DATA") ||
+                    segment.contains("SEARCHING") ||
+                    segment.contains("UNABLE TO CONNECT") ||
+                    segment.contains("BUS INIT") ||
+                    segment.contains("STOPPED") ||
+                    segment.contains("ERROR") ||
+                    segment == "OK"
+            }
+            .toList()
+
+        if (rawSegments.isEmpty()) {
             return emptyList()
         }
 
-        val dtcs = linkedSetOf<String>()
-        val lines = response
-            .uppercase(Locale.US)
-            .lineSequence()
-            .map { it.replace(Regex("[^0-9A-F]"), "") }
-            .filter { it.isNotEmpty() }
-            .toList()
+        // Accumulator for ISO-TP multi-frame messages (`0:43...`, `1:...`, `2:...`)
+        var multiFrameHex: StringBuilder? = null
+        var multiFrameExpectedCount: Int? = null
 
-        val hexPayloadBuilder = StringBuilder()
-        for (line in lines) {
-            if (line.length <= 3 && !line.startsWith(responseHeader)) continue
-
-            val headerIndex = line.indexOf(responseHeader)
-            if (headerIndex != -1) {
-                val afterHeader = line.substring(headerIndex + responseHeader.length)
-                val dtcHex = if (afterHeader.length >= 2 && afterHeader.length % 4 == 2) {
-                    afterHeader.substring(2)
-                } else {
-                    afterHeader
-                }
-                hexPayloadBuilder.append(dtcHex)
-            } else if (line.length >= 3 && line[1] in '0'..'9' && line[0] in '0'..'2') {
-                hexPayloadBuilder.append(line.substring(2))
-            }
+        fun flushMultiFrame() {
+            val payload = multiFrameHex?.toString() ?: return
+            decodeWordsFromHex(payload, maxWords = multiFrameExpectedCount, outDtcs = dtcs, outPairs = decodedPairs)
+            multiFrameHex = null
+            multiFrameExpectedCount = null
         }
 
-        val payload = hexPayloadBuilder.toString()
-        val decodedPairs = mutableListOf<String>()
+        for (segment in rawSegments) {
+            val compactNoSpaces = segment.replace(Regex("\\s+"), "")
+            val isoTpMatch = ISOTP_FRAME_REGEX.matchEntire(compactNoSpaces)
+
+            if (isoTpMatch != null) {
+                val frameIndexHex = isoTpMatch.groupValues[1]
+                val frameBodyHex = isoTpMatch.groupValues[2].replace(Regex("[^0-9A-F]"), "")
+
+                if (frameIndexHex == "0") {
+                    flushMultiFrame()
+                    val headerIdx = frameBodyHex.indexOf(normalizedHeader)
+                    if (headerIdx != -1) {
+                        val afterHeader = frameBodyHex.substring(headerIdx + normalizedHeader.length)
+                        if (afterHeader.length >= 2) {
+                            val countByte = afterHeader.substring(0, 2).toIntOrNull(16)
+                            multiFrameExpectedCount = countByte?.takeIf { it > 0 }
+                            multiFrameHex = StringBuilder(afterHeader.substring(2))
+                        }
+                    }
+                } else if (multiFrameHex != null) {
+                    multiFrameHex?.append(frameBodyHex)
+                }
+                continue
+            }
+
+            // Standard single-frame segment (not an ISO-TP `X:` frame)
+            val hexOnly = compactNoSpaces.replace(Regex("[^0-9A-F]"), "")
+            if (hexOnly.isEmpty()) continue
+
+            // Pure 3-hex-char CAN ISO-TP byte-length header line (e.g. "00A", "008")
+            if (hexOnly.length <= 3 && !hexOnly.startsWith(normalizedHeader)) {
+                flushMultiFrame()
+                continue
+            }
+
+            // Flush any previous multi-frame message before processing a new ECU single frame
+            flushMultiFrame()
+
+            val headerIdx = hexOnly.indexOf(normalizedHeader)
+            if (headerIdx == -1) continue
+
+            val afterHeader = hexOnly.substring(headerIdx + normalizedHeader.length)
+            if (afterHeader.length < 2) continue
+
+            // In ISO 15765-4 CAN single-frame responses, `afterHeader` starts with a 1-byte DTC count
+            // followed by N * 4 hex chars, so `afterHeader.length % 4 == 2` (e.g., `00` -> len 2, `012404` -> len 6).
+            // In non-CAN protocols (KWP2000 / ISO 9141 / J1850), there is no count byte and `afterHeader.length % 4 == 0`.
+            val (dtcPayload, maxCount) = if (afterHeader.length % 4 == 2) {
+                val count = afterHeader.substring(0, 2).toIntOrNull(16) ?: 0
+                if (count == 0) {
+                    "" to 0
+                } else {
+                    afterHeader.substring(2) to count
+                }
+            } else {
+                afterHeader to null
+            }
+
+            decodeWordsFromHex(dtcPayload, maxWords = maxCount, outDtcs = dtcs, outPairs = decodedPairs)
+        }
+
+        flushMultiFrame()
+
+        AppLogger.log(
+            "ObdManager: parseDtcResponse(hdr=$normalizedHeader) -> segments=$rawSegments, decoded=$decodedPairs"
+        )
+
+        return dtcs.toList()
+    }
+
+    private fun decodeWordsFromHex(
+        hexPayload: String,
+        maxWords: Int?,
+        outDtcs: MutableSet<String>,
+        outPairs: MutableList<String>
+    ) {
         var i = 0
-        while (i + 4 <= payload.length) {
-            val word = payload.substring(i, i + 4)
+        var decodedCount = 0
+        while (i + 4 <= hexPayload.length) {
+            if (maxWords != null && decodedCount >= maxWords) break
+            val word = hexPayload.substring(i, i + 4)
             if (word != "0000") {
                 val decoded = decodeDtcWord(word)
                 if (decoded != null) {
-                    dtcs.add(decoded)
-                    decodedPairs.add("$word->$decoded")
+                    outDtcs.add(decoded)
+                    outPairs.add("$word->$decoded")
+                    decodedCount++
                 } else {
-                    decodedPairs.add("$word->INVALID")
+                    outPairs.add("$word->INVALID")
                 }
             }
             i += 4
         }
-
-        if (lines.isNotEmpty()) {
-            AppLogger.log(
-                "ObdManager: parseDtcResponse(hdr=$responseHeader) -> hexLines=$lines, " +
-                    "payload='$payload', decoded=$decodedPairs"
-            )
-        }
-
-        return dtcs.toList()
     }
 
     internal fun decodeDtcWord(fourHexChars: String): String? {
@@ -561,11 +770,9 @@ class ObdManager(
         return "$prefix$firstDigit$secondChar$rest"
     }
 
-    internal fun isEvapDtc(dtc: String): Boolean {
+    internal fun isAllowedAutoClearDtc(dtc: String): Boolean {
         val normalized = dtc.trim().uppercase(Locale.US)
-        if (!normalized.startsWith("P0") || normalized.length != 5) return false
-        val codeNumber = normalized.substring(1).toIntOrNull() ?: return false
-        return codeNumber in EVAP_DTC_RANGE
+        return normalized in ALLOWED_AUTO_CLEAR_DTCS
     }
 
     internal fun isMode04ClearConfirmed(response: String): Boolean {

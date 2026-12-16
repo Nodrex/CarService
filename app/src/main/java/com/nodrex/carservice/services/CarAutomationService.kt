@@ -5,6 +5,7 @@ import android.app.AppOpsManager
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.app.usage.UsageEvents
 import android.app.usage.UsageStatsManager
@@ -21,6 +22,7 @@ import android.os.Process
 import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.nodrex.carservice.MainActivity
 import com.nodrex.carservice.R
 import com.nodrex.carservice.data.ObdSettingsRepository
 import com.nodrex.carservice.obd.BatteryHealthLevel
@@ -74,6 +76,8 @@ class CarAutomationService : Service() {
     companion object {
         private const val NOTIFICATION_CHANNEL_ID = "CarServiceChannel"
         private const val NOTIFICATION_ID = 1001
+        private const val REQUEST_CODE_OPEN_APP = 2001
+        private const val REQUEST_CODE_SCAN_AND_CLEAR = 2002
 
         const val ACTION_RUN_OBD_CHECK_NOW = "com.nodrex.carservice.action.RUN_OBD_CHECK_NOW"
         const val ACTION_LAUNCH_DRIVING_APPS = "com.nodrex.carservice.action.LAUNCH_DRIVING_APPS"
@@ -287,7 +291,7 @@ class CarAutomationService : Service() {
                 onSuccess = { checkResult ->
                     AppLogger.log(
                         "CarAutomationService: OBD check succeeded -> battery=${checkResult.batteryStatus}, " +
-                            "evapDtcs=${checkResult.evapDtcs}, nonEvapDtcs=${checkResult.nonEvapDtcs}, evapCleared=${checkResult.evapCodesCleared}"
+                            "allowedDtcs=${checkResult.allowedDtcs}, blockingDtcs=${checkResult.blockingDtcs}, evapCleared=${checkResult.evapCodesCleared}"
                     )
                     ObdStatusTracker.onScanSucceeded(checkResult)
                     applyObdCheckResultToNotification(checkResult)
@@ -306,7 +310,7 @@ class CarAutomationService : Service() {
 
     private fun applyObdCheckResultToNotification(result: ObdCheckResult) {
         val battery = result.batteryStatus
-        val hasNonEvapFault = result.hasNonEvapFault
+        val hasBlockingDtcs = result.hasBlockingDtcs
 
         val batterySuffix = if (battery != null) {
             val formattedVoltage = String.format(Locale.US, "%.1fV", battery.voltage)
@@ -315,12 +319,12 @@ class CarAutomationService : Service() {
             ""
         }
 
-        if (hasNonEvapFault) {
-            val nonEvapText = result.nonEvapDtcs.joinToString(", ")
-            val newContentText = "ENGINE ALERT: $nonEvapText (Not Cleared)$batterySuffix"
+        if (hasBlockingDtcs) {
+            val blockingText = result.blockingDtcs.joinToString(", ")
+            val newContentText = "NOT CLEARED — Other DTC: $blockingText$batterySuffix"
             currentNotificationText = newContentText
             AppLogger.log(
-                "CarAutomationService: Non-EVAP fault detected ($nonEvapText) -> triggering critical flashing red alert notification"
+                "CarAutomationService: Blocking DTC(s) detected ($blockingText) -> triggering critical flashing red alert notification"
             )
             startCriticalFlashingNotification(newContentText)
             return
@@ -329,15 +333,28 @@ class CarAutomationService : Service() {
         if (battery == null) {
             AppLogger.log("CarAutomationService: Battery voltage missing from result; preserving previous notification color")
             if (result.evapCodesCleared) {
-                currentNotificationText = "Car Service Active • EVAP Cleared"
+                val clearedList = result.allowedDtcs.joinToString(", ")
+                currentNotificationText = if (clearedList.isNotEmpty()) {
+                    "Car Service Active • Cleared: $clearedList"
+                } else {
+                    "Car Service Active • EVAP Cleared"
+                }
                 postNotificationUpdate(currentNotificationText, currentNotificationColor)
             }
             return
         }
 
         val formattedVoltage = String.format(Locale.US, "%.1fV", battery.voltage)
-        val evapSuffix = if (result.evapCodesCleared) " • EVAP Cleared" else ""
-        val newContentText = "Car Service Active • Battery: $formattedVoltage (${battery.estimatedPercent}%)$evapSuffix"
+        val newContentText = if (result.evapCodesCleared) {
+            val clearedList = result.allowedDtcs.joinToString(", ")
+            if (clearedList.isNotEmpty()) {
+                "Car Service Active • Cleared: $clearedList • Battery: $formattedVoltage (${battery.estimatedPercent}%)"
+            } else {
+                "Car Service Active • EVAP Cleared • Battery: $formattedVoltage (${battery.estimatedPercent}%)"
+            }
+        } else {
+            "Car Service Active • Battery: $formattedVoltage (${battery.estimatedPercent}%)"
+        }
         currentNotificationText = newContentText
 
         AppLogger.log(
@@ -699,13 +716,36 @@ class CarAutomationService : Service() {
     }
 
     private fun buildNotification(contentText: String, colorInt: Int?): Notification {
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val openAppPendingIntent = PendingIntent.getActivity(
+            this,
+            REQUEST_CODE_OPEN_APP,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val scanAndClearIntent = Intent(this, CarAutomationService::class.java).apply {
+            action = ACTION_RUN_OBD_CHECK_NOW
+        }
+        val scanAndClearPendingIntent = PendingIntent.getForegroundService(
+            this,
+            REQUEST_CODE_SCAN_AND_CLEAR,
+            scanAndClearIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
         val builder = NotificationCompat.Builder(this, NOTIFICATION_CHANNEL_ID)
             .setContentTitle(DEFAULT_CONTENT_TITLE)
             .setContentText(contentText)
+            .setStyle(NotificationCompat.BigTextStyle().bigText(contentText))
             .setSmallIcon(R.mipmap.ic_launcher)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setContentIntent(openAppPendingIntent)
+            .addAction(R.drawable.ic_tile_obd, "Scan & Clear", scanAndClearPendingIntent)
 
         if (colorInt != null) {
             builder.setColor(colorInt)

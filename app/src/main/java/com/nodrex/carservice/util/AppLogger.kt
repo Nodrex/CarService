@@ -71,8 +71,11 @@ object AppLogger {
         val timestamp = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
         val formattedMessage = "[$timestamp] [v$appVersionName] $message"
 
-        // Log to Logcat
-        Log.d(TAG, formattedMessage)
+        // Log to Logcat (safe in JVM unit tests where android.util.Log is stubbed)
+        try {
+            Log.d(TAG, formattedMessage)
+        } catch (_: Throwable) {
+        }
 
         // Thread-safe atomic update of in-memory UI state flow
         _logs.update { current ->

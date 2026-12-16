@@ -553,9 +553,10 @@ fun ManualObdCheckCard(
                     )
                 }
 
-                // Non-EVAP Fault Red Warning Banner
-                if (lastResult?.hasNonEvapFault == true) {
+                // Blocking DTC Explicit Red Warning Banner
+                if (lastResult?.hasBlockingDtcs == true) {
                     Spacer(modifier = Modifier.height(10.dp))
+                    val blockingBannerText = formatBlockingDtcReason(lastResult)
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
                         shape = MaterialTheme.shapes.small,
@@ -563,7 +564,7 @@ fun ManualObdCheckCard(
                         border = BorderStroke(1.dp, ObdCriticalRed)
                     ) {
                         Text(
-                            text = "Non-EVAP fault detected: ${lastResult.nonEvapDtcs.joinToString(", ")} — Auto-clear aborted",
+                            text = blockingBannerText,
                             color = ObdCriticalRed,
                             style = MaterialTheme.typography.bodyMedium,
                             fontWeight = FontWeight.Bold,
@@ -576,6 +577,15 @@ fun ManualObdCheckCard(
     }
 }
 
+private fun formatBlockingDtcReason(result: ObdCheckResult): String {
+    val blockingText = result.blockingDtcs.joinToString(", ")
+    return if (result.allowedDtcs.isEmpty()) {
+        "Not cleared — unexpected code(s) found: $blockingText"
+    } else {
+        "Found: ${result.allDtcs.joinToString(", ")} — Not cleared because $blockingText is not in the auto-clear list"
+    }
+}
+
 private fun formatEvapStatusText(result: ObdCheckResult?, errorMessage: String?): String {
     if (errorMessage != null) {
         return "Adapter not connected"
@@ -584,14 +594,13 @@ private fun formatEvapStatusText(result: ObdCheckResult?, errorMessage: String?)
         return "Not scanned yet"
     }
 
-    val evapDtcs = result.evapDtcs
-
+    val allowed = result.allowedDtcs
     return when {
-        result.evapCodesCleared && evapDtcs.size == 1 -> "EVAP code ${evapDtcs.first()} cleared"
-        result.evapCodesCleared && evapDtcs.isNotEmpty() -> "EVAP codes ${evapDtcs.joinToString()} cleared"
-        result.evapCodesCleared -> "EVAP codes cleared"
-        evapDtcs.isNotEmpty() && result.hasNonEvapFault -> "EVAP code ${evapDtcs.joinToString()} (not cleared)"
-        evapDtcs.isNotEmpty() -> "EVAP code ${evapDtcs.joinToString()} detected"
+        result.evapCodesCleared && allowed.isNotEmpty() -> "Cleared EVAP: ${allowed.joinToString(", ")}"
+        result.evapCodesCleared -> "Cleared EVAP"
+        result.hasBlockingDtcs && allowed.isNotEmpty() -> "Not cleared (${allowed.joinToString(", ")} + blocking)"
+        result.hasBlockingDtcs -> "Not cleared (blocking DTC)"
+        allowed.isNotEmpty() -> "EVAP detected: ${allowed.joinToString(", ")}"
         else -> "No EVAP issues"
     }
 }

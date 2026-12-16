@@ -5,6 +5,12 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlin.math.roundToInt
 
+/**
+ * Strict 3-code EVAP allowlist. Mode 04 (Clear DTCs) is ONLY permitted when at least one
+ * code from this set is detected AND zero codes outside this set exist.
+ */
+val ALLOWED_AUTO_CLEAR_DTCS: Set<String> = setOf("P2404", "P0440", "P0457")
+
 enum class BatteryHealthLevel {
     HEALTHY_GREEN,
     WARNING_YELLOW,
@@ -25,11 +31,12 @@ data class BatteryStatus(
 
 data class ObdCheckResult(
     val batteryStatus: BatteryStatus?,
-    val evapDtcs: List<String>,
-    val nonEvapDtcs: List<String>,
+    val allowedDtcs: List<String>,
+    val blockingDtcs: List<String>,
     val evapCodesCleared: Boolean
 ) {
-    val hasNonEvapFault: Boolean get() = nonEvapDtcs.isNotEmpty()
+    val allDtcs: List<String> get() = (allowedDtcs + blockingDtcs).distinct()
+    val hasBlockingDtcs: Boolean get() = blockingDtcs.isNotEmpty()
 }
 
 /**
